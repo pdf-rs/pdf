@@ -1,4 +1,5 @@
 use std::fmt::{Debug, Formatter};
+use crate::backend::MAX_ID;
 use crate::error::*;
 use crate::object::*;
 use crate as pdf;
@@ -128,6 +129,18 @@ impl XRefTable {
     /// are left alone. `skip` is shorter than the table in general: an object
     /// number beyond its end is not skipped.
     pub fn add_entries_from_skipping(&mut self, section: XRefSection, skip: &[bool]) -> Result<()> {
+        // 7.5.8.2: /Size shall be one greater than the highest object number in
+        // the file, but some writers leave it too small while the section keeps
+        // going (pdf-rs/pdf#160: /Size 27 for a section whose /Index names
+        // objects 28 and 29). Those entries are in the file, so grow the table
+        // to fit them rather than dropping them on the floor.
+        if let Some((last, _)) = section.entries().last() {
+            let num_objects = last as ObjNr + 1;
+            if num_objects > MAX_ID as ObjNr {
+                bail!("too many objects");
+            }
+            self.ensure_len(num_objects);
+        }
         for (i, &entry) in section.entries() {
             if skip.get(i).copied().unwrap_or(false) {
                 continue;
