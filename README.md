@@ -6,8 +6,11 @@ Write the description yourself. It is better to create an issue than creating a 
 Please create only one PR containing multiple commits. Merging multiple PRs can cause merge conflicts and usually friction that could be avoided.
 You may use AI in your own work, but code submitted to this repository needs to be writen by a human.
 
-# pdf-rs [![test](https://github.com/pdf-rs/pdf/actions/workflows/test.yml/badge.svg)](https://github.com/pdf-rs/pdf/actions/workflows/test.yml) 
+# pdf-rs [![test](https://github.com/pdf-rs/pdf/actions/workflows/test.yml/badge.svg)](https://github.com/pdf-rs/pdf/actions/workflows/test.yml) [![crates.io](https://img.shields.io/crates/v/pdf.svg)](https://crates.io/crates/pdf) [![docs.rs](https://docs.rs/pdf/badge.svg)](https://docs.rs/pdf) [![license](https://img.shields.io/crates/l/pdf.svg)](#license)
 Read, alter and write PDF files.
+
+The `pdf` crate is published on [crates.io](https://crates.io/crates/pdf) and its API
+documentation is on [docs.rs/pdf](https://docs.rs/pdf).
 
 Modifying and writing PDFs is still experimental.
 
