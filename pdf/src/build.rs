@@ -188,7 +188,6 @@ impl CatalogBuilder {
             dests: None,
             metadata: None,
             outlines: None,
-            struct_tree_root: None,
             forms: None,
             page_labels: None,
             page_layout: None,
