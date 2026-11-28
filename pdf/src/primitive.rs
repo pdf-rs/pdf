@@ -524,31 +524,71 @@ impl PdfString {
     pub fn into_bytes(self) -> IBytes {
         self.data
     }
-    /// without encoding information the PdfString cannot be decoded into a String
-    /// therefore only lossy decoding is possible replacing unknown characters.
-    /// For decoding correctly see
-    /// pdf_tools/src/lib.rs
+    /// Decode a text string per 7.9.2.2, replacing undefined code points with
+    /// U+FFFD.
+    ///
+    /// `FE FF` means UTF-16BE and `EF BB BF` means UTF-8 (PDF 2.0). A string
+    /// with no byte order mark is PDFDocEncoding (Annex D) \u{2014} not UTF-8,
+    /// and not Windows-1252, which differs from it in 40 code points.
     pub fn to_string_lossy(&self) -> String {
-        if self.data.starts_with(&[0xfe, 0xff]) {
-            crate::font::utf16be_to_string_lossy(&self.data[2..])
-        } else {
-            String::from_utf8_lossy(&self.data).into()
-        }
+        self.decode_lossy(false)
     }
-    /// without encoding information the PdfString cannot be sensibly decoded into a String
-    /// converts to a Rust String but only works for valid UTF-8, UTF-16BE and ASCII characters
-    /// if invalid bytes found an Error is returned
+
+    /// Decode a text string, failing only where the string claims UTF-16BE or
+    /// UTF-8 but is not.
     pub fn to_string(&self) -> Result<String> {
+        self.decode(false)
+    }
+
+    /// `to_string_lossy`, with `utf8_without_bom` letting a string that has no
+    /// byte order mark and is valid UTF-8 throughout be read as UTF-8.
+    ///
+    /// That is off-spec (7.9.2.2 says PDFDocEncoding), but producers do write
+    /// it, and the caller knows its file: the flag is the caller saying so,
+    /// rather than every string being guessed at.
+    pub fn to_string_lossy_with(&self, utf8_without_bom: bool) -> String {
+        self.decode_lossy(utf8_without_bom)
+    }
+
+    /// `to_string`, with the same `utf8_without_bom` option as
+    /// [`PdfString::to_string_lossy_with`].
+    pub fn to_string_with(&self, utf8_without_bom: bool) -> Result<String> {
+        self.decode(utf8_without_bom)
+    }
+
+    fn decode(&self, utf8_without_bom: bool) -> Result<String> {
         if self.data.starts_with(&[0xfe, 0xff]) {
-            Ok(String::from(
+            return Ok(String::from(
                 std::str::from_utf8(crate::font::utf16be_to_string(&self.data[2..])?.as_bytes())
                     .map_err(|_| PdfError::Utf8Decode)?,
-            ))
-        } else {
-            Ok(String::from(
-                std::str::from_utf8(&self.data).map_err(|_| PdfError::Utf8Decode)?,
-            ))
+            ));
         }
+        if let Some(rest) = self.data.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+            return Ok(String::from(
+                std::str::from_utf8(rest).map_err(|_| PdfError::Utf8Decode)?,
+            ));
+        }
+        if utf8_without_bom {
+            if let Ok(s) = std::str::from_utf8(&self.data) {
+                return Ok(String::from(s));
+            }
+        }
+        Ok(crate::encoding::pdf_doc_encoding_string(&self.data))
+    }
+
+    fn decode_lossy(&self, utf8_without_bom: bool) -> String {
+        if self.data.starts_with(&[0xfe, 0xff]) {
+            return crate::font::utf16be_to_string_lossy(&self.data[2..]);
+        }
+        if let Some(rest) = self.data.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+            return String::from_utf8_lossy(rest).into();
+        }
+        if utf8_without_bom {
+            if let Ok(s) = std::str::from_utf8(&self.data) {
+                return String::from(s);
+            }
+        }
+        crate::encoding::pdf_doc_encoding_string(&self.data)
     }
 }
 
@@ -1013,17 +1053,16 @@ mod tests {
         let s = PdfString::new([0xfe, 0xff, 0x00, 0xe4 /*ä*/].as_slice().into());
         assert_eq!(s.to_string_lossy(), "ä");
         assert_eq!(s.to_string().unwrap(), "ä");
-        // verify valid UTF-8 bytestream with umlaut works
-        let s = PdfString::new([b'm', b'i', b't', 0xc3, 0xa4 /*ä*/].as_slice().into());
+        // a valid UTF-8 bytestream is still PDFDocEncoding without the mark
+        let s = PdfString::new([b'm', b'i', b't', 0xc3, 0xa4 /*ä as UTF-8*/].as_slice().into());
+        assert_eq!(s.to_string_lossy(), "mitÃ¤");
+        assert_eq!(s.to_string_with(true).unwrap(), "mitä");
+        // and the lenient reading, for callers that ask for it
+        assert_eq!(s.to_string_lossy_with(true), "mitä");
+        // verify a Latin-1 bytestream is read as PDFDocEncoding, not replaced
+        let s = PdfString::new([b'm', b'i', b't', 0xe4 /*ä in PDFDocEncoding*/].as_slice().into());
         assert_eq!(s.to_string_lossy(), "mitä");
         assert_eq!(s.to_string().unwrap(), "mitä");
-        // verify valid ISO-8859-1 bytestream with umlaut fails
-        let s = PdfString::new([b'm', b'i', b't', 0xe4 /*ä in latin1*/].as_slice().into());
-        let repl_ch = ['m', 'i', 't', std::char::REPLACEMENT_CHARACTER]
-            .iter()
-            .collect::<String>();
-        assert_eq!(s.to_string_lossy(), repl_ch);
-        assert!(s.to_string().is_err()); // FIXME verify it is a PdfError::Utf16Decode
     }
 
     #[test]
