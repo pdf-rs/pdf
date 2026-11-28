@@ -99,8 +99,8 @@ pub struct Catalog {
     #[pdf(key = "Metadata")]
     pub metadata: Option<Ref<Stream<()>>>,
 
-    #[pdf(key = "StructTreeRoot")]
-    pub struct_tree_root: Option<StructTreeRoot>,
+    // StructTreeRoot: dict — not read; `object/types/structtree.rs` still has
+    // the type for anyone who wants to resolve the entry themselves.
 
 // MarkInfo: dict
 // Lang: text string
