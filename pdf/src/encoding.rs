@@ -113,6 +113,45 @@ impl ObjectWrite for Encoding {
         }
     }
 }
+impl BaseEncoding {
+    /// Whether this is one of the predefined CMaps in which every character
+    /// code is two bytes, big-endian (9.7.5.2, Table 118, and Adobe's
+    /// *Predefined CMap* list): the identity CMaps and the UCS-2 and UTF-16
+    /// flavours of Adobe's Unicode CMaps, `UniJIS-UCS2-H`,
+    /// `UniGB-UTF16-V`, `UniJIS2004-UTF16-HW` and friends.
+    ///
+    /// The UTF-8 and UTF-32 flavours (`UniJIS-UTF8-H`,
+    /// `UniJISX0213-UTF32-V`) are deliberately *not* included: their codes are
+    /// not two bytes long, so a two-bytes-per-code reader must not take that
+    /// path for them.
+    pub fn is_unicode_cmap(&self) -> bool {
+        match self {
+            BaseEncoding::IdentityH => true,
+            BaseEncoding::Other(name) => is_unicode_cmap_name(name),
+            _ => false,
+        }
+    }
+}
+
+/// The name test behind [`BaseEncoding::is_unicode_cmap`]: `Identity-H`,
+/// `Identity-V` (9.7.5.2) or a `Uni*` CMap with a UCS-2 or UTF-16 encoding.
+pub fn is_unicode_cmap_name(name: &str) -> bool {
+    if name == "Identity-H" || name == "Identity-V" {
+        return true;
+    }
+    if !name.starts_with("Uni") {
+        return false;
+    }
+    // Uni<registry>[-<ordering>]-<encoding>-[HV] — e.g. UniJIS-UCS2-H,
+    // UniCNS-UTF16-V, UniJIS2004-UTF16-HW, UniKS-UCS2-V.
+    let mut parts = name.rsplit('-');
+    parts.next(); // the writing mode: H, V, HW, VW
+    match parts.next() {
+        Some("UCS2") | Some("UTF16") => true,
+        _ => false,
+    }
+}
+
 impl Encoding {
     pub fn standard() -> Encoding {
         Encoding {
@@ -124,5 +163,50 @@ impl Encoding {
 impl DeepClone for Encoding {
     fn deep_clone(&self, _cloner: &mut impl pdf::object::Cloner) -> Result<Self> {
         Ok(self.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_byte_cmaps() {
+        for name in [
+            "Identity-H",
+            "Identity-V",
+            "UniJIS-UCS2-H",
+            "UniGB-UCS2-V",
+            "UniCNS-UTF16-H",
+            "UniKS-UTF16-V",
+            "UniJIS2004-UTF16-HW",
+        ] {
+            let enc = BaseEncoding::Other(name.to_owned());
+            assert!(enc.is_unicode_cmap(), "{name} should be a two-byte CMap");
+        }
+    }
+
+    #[test]
+    fn variable_length_cmaps_are_not_two_byte() {
+        for name in ["UniJIS-UTF8-H", "UniGB-UTF8-V", "UniJISX0213-UTF32-H"] {
+            let enc = BaseEncoding::Other(name.to_owned());
+            assert!(!enc.is_unicode_cmap(), "{name} is not two bytes per code");
+        }
+    }
+
+    #[test]
+    fn single_byte_encodings_are_not_cmaps() {
+        for base in [
+            BaseEncoding::StandardEncoding,
+            BaseEncoding::WinAnsiEncoding,
+            BaseEncoding::MacRomanEncoding,
+            BaseEncoding::SymbolEncoding,
+            BaseEncoding::MacExpertEncoding,
+            BaseEncoding::None,
+            BaseEncoding::Other("Uni".to_owned()),
+            BaseEncoding::Other("Nonsense-H".to_owned()),
+        ] {
+            assert!(!base.is_unicode_cmap(), "{base:?} is single byte");
+        }
     }
 }
