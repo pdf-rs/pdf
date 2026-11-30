@@ -1450,8 +1450,10 @@ pub struct Trailer {
     #[pdf(key = "Root")]
     pub root:               RcRef<Catalog>,
 
+    /// 7.5.5: `/Encrypt` names the encryption dictionary, directly or by
+    /// reference; MuPDF writes it inline and other producers write `10 0 R`.
     #[pdf(key = "Encrypt")]
-    pub encrypt_dict:       Option<RcRef<CryptDict>>,
+    pub encrypt_dict:       Option<MaybeRef<CryptDict>>,
 
     #[pdf(key = "Info", indirect)]
     pub info_dict:          Option<InfoDict>,

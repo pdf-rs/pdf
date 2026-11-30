@@ -101,7 +101,7 @@ impl ObjectWrite for Permissions {
 }
 
 /// 7.6.1 Table 20 + 7.6.3.2 Table 21
-#[derive(Object, Debug, Clone, DataSize)]
+#[derive(Object, ObjectWrite, Debug, Clone, DataSize)]
 pub struct CryptDict {
     #[pdf(key="O")]
     o: PdfString,
@@ -144,7 +144,7 @@ pub struct CryptDict {
     _other: Dictionary
 }
 
-#[derive(Object, Debug, Clone, Copy, PartialEq, Eq, DataSize)]
+#[derive(Object, ObjectWrite, Debug, Clone, Copy, PartialEq, Eq, DataSize)]
 pub enum CryptMethod {
     None,
     V2,
@@ -152,13 +152,13 @@ pub enum CryptMethod {
     AESV3,
 }
 
-#[derive(Object, Debug, Clone, Copy, DataSize)]
+#[derive(Object, ObjectWrite, Debug, Clone, Copy, PartialEq, Eq, DataSize)]
 pub enum AuthEvent {
     DocOpen,
     EFOpen
 }
 
-#[derive(Object, Debug, Clone, DataSize)]
+#[derive(Object, ObjectWrite, Debug, Clone, DataSize)]
 #[pdf(Type="CryptFilter?")]
 pub struct CryptFilter {
     #[pdf(key="CFM", default="CryptMethod::None")]
