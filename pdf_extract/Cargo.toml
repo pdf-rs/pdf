@@ -1,0 +1,21 @@
+[package]
+name = "pdf_extract"
+version = "0.1.0"
+authors = [
+    "Sebastian Köln <s3bk@protonmail.com>",
+]
+repository = "https://github.com/pdf-rs/pdf"
+readme = "README.md"
+keywords = ["pdf", "image", "extract"]
+license = "MIT"
+documentation = "https://docs.rs/pdf_extract"
+edition = "2021"
+description = "High level image extraction for the pdf crate"
+
+[dependencies]
+pdf = { version = "0.10.0", path = "../pdf" }
+png = "0.17"
+log = "0.4.14"
+
+[lib]
+doctest = false
