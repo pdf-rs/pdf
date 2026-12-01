@@ -2,6 +2,7 @@
 members = [
     "pdf",
     "pdf_derive",
+    "pdf_extract",
     "examples",
 ]
 resolver = "2"
