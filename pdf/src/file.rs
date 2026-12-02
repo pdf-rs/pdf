@@ -699,6 +699,14 @@ where
             // the process.
             XRef::Free { .. } => err!(other!("object {} is free and can not be updated", old.id)),
             XRef::Raw { gen_nr, .. } => PlainRef { id: old.id, gen: gen_nr },
+            // An object inside an object stream has no room left in it: the
+            // stream was written once, and a new value cannot be put there.
+            // A full rewrite (`rebuild`) does not care where the old value
+            // lived — it writes every object afresh — so keeping the number is
+            // possible there, and it keeps every parent that points at this
+            // object pointing at it. Without that, the object moves and every
+            // reference to it silently keeps naming the old, unchanged copy.
+            XRef::Stream { .. } if options.in_place => PlainRef { id: old.id, gen: 0 },
             XRef::Stream { .. } => return self.create(obj),
             XRef::Promised => PlainRef { id: old.id, gen: 0 },
             XRef::Invalid => err!(PdfError::NullRef { obj_nr: old.id }),
@@ -756,7 +764,16 @@ where
 
 #[derive(Default)]
 pub struct UpdateOptions {
-    pub merge: bool
+    pub merge: bool,
+
+    /// Keep the object's number even when the value that was read for it came
+    /// from an object stream, instead of giving it a new one. Both writers put
+    /// the new value into the file as an ordinary object at that number, and a
+    /// reader that combines cross-reference sections takes the newest entry, so
+    /// the stream's old copy no longer decides what the object is. Without it
+    /// the object moves, and every dictionary that named it goes on naming the
+    /// old, unchanged copy — the update is written but unreachable.
+    pub in_place: bool,
 }
 
 /// Options for [`Storage::rebuild`].
