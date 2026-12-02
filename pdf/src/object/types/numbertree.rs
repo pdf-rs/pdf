@@ -1,4 +1,10 @@
+use std::collections::HashSet;
+
 use super::prelude::*;
+
+/// A `/Kids` chain deeper than this is treated as broken: 64 levels is far
+/// beyond what any writer produces, and it bounds the recursion.
+const MAX_NUMBER_TREE_DEPTH: usize = 64;
 
 #[derive(Clone, DataSize, Debug)]
 pub struct NumberTree<T> {
@@ -96,6 +102,24 @@ impl<T: ObjectWrite> ObjectWrite for NumberTree<T> {
 }
 impl<T: Object + DataSize> NumberTree<T> {
     pub fn walk(&self, r: &impl Resolve, callback: &mut dyn FnMut(i32, &T)) -> Result<()> {
+        // A number tree is a tree in a well-formed file, but `/Kids` may point
+        // back at a node that is already being visited. Without a guard that is
+        // an endless walk (and a stack overflow once the depth is reached), and
+        // with a wide node it is exponential, so a depth limit alone is not
+        // enough: remember every node that has been entered.
+        let mut seen = HashSet::new();
+        self.walk_limited(r, callback, &mut seen, MAX_NUMBER_TREE_DEPTH)
+    }
+    fn walk_limited(
+        &self,
+        r: &impl Resolve,
+        callback: &mut dyn FnMut(i32, &T),
+        seen: &mut HashSet<ObjNr>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth == 0 {
+            bail!("number tree: /Kids chain is deeper than {MAX_NUMBER_TREE_DEPTH}");
+        }
         match self.node {
             NumberTreeNode::Leaf(ref items) => {
                 for &(idx, ref val) in items {
@@ -104,8 +128,11 @@ impl<T: Object + DataSize> NumberTree<T> {
             }
             NumberTreeNode::Intermediate(ref items) => {
                 for &tree_ref in items {
+                    if !seen.insert(tree_ref.get_inner().id) {
+                        bail!("number tree: /Kids contains object {} more than once", tree_ref.get_inner().id);
+                    }
                     let tree = r.get(tree_ref)?;
-                    tree.walk(r, callback)?;
+                    tree.walk_limited(r, callback, seen, depth - 1)?;
                 }
             }
         }

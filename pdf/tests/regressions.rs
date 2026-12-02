@@ -14,8 +14,8 @@ use pdf::content::{parse_ops, serialize_ops, Op};
 use pdf::enc::{LZWFlateParams, StreamFilter};
 use pdf::file::{CachedFile, FileOptions, OpenMode, UpdateOptions};
 use pdf::object::{
-    ImageDict, ImageXObject, NameTree, NameTreeNode, NoResolve, Object, PlainRef, Resolve, Stream,
-    Updater,
+    ImageDict, ImageXObject, NameTree, NameTreeNode, NoResolve, NumberTree, Object, PlainRef,
+    Resolve, Stream, Updater,
 };
 use pdf::primitive::{PdfString, Primitive};
 
@@ -206,6 +206,79 @@ fn well_formed_name_tree_walks() {
     objects.push(s("<< /Names [(a) 1 (b) 2] >>"));
     objects.push(s("<< /Names [(c) 3] >>"));
     assert_eq!(walk_names(&objects).unwrap(), 3);
+}
+
+// ----------------------------------------------------- 7.9.7 number trees
+
+/// Catalog, page tree, page, then a number tree rooted at object 4 whose
+/// `/Kids` is `kids`.
+fn number_tree_pdf(kids: &str) -> Vec<Option<String>> {
+    vec![
+        s("<< /Type /Catalog /Pages 2 0 R >>"),
+        s("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        s("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>"),
+        s(&format!("<< /Kids [{kids}] /Limits [0 9] >>")),
+    ]
+}
+
+fn walk_numbers(objects: &[Option<String>]) -> pdf::error::Result<usize> {
+    let file = load(objects);
+    let tree = NumberTree::<Primitive>::from_primitive(
+        Primitive::Reference(PlainRef { id: 4, gen: 0 }),
+        &file,
+    )?;
+    let mut count = 0;
+    tree.walk(&file, &mut |_key, _value| count += 1)?;
+    Ok(count)
+}
+
+#[test]
+fn number_tree_that_points_back_at_itself_is_rejected() {
+    // 7.9.7: a number tree is a tree; a /Kids entry that leads back to a node
+    // already entered is a false document. It used to recurse until the stack
+    // (or the allocator) gave out.
+    let err = walk_numbers(&number_tree_pdf("4 0 R")).expect_err("self-cycle must be rejected");
+    assert!(
+        err.to_string().contains("more than once"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn number_tree_cycle_between_two_nodes_is_rejected() {
+    let mut objects = number_tree_pdf("5 0 R");
+    objects.push(s("<< /Kids [4 0 R] >>"));
+    let err = walk_numbers(&objects).expect_err("cycle must be rejected");
+    assert!(
+        err.to_string().contains("more than once"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn number_tree_depth_is_bounded() {
+    // A straight 200-deep chain is not a cycle, but it is still deeper than
+    // any real file and must not exhaust the stack.
+    let depth = 200;
+    let mut objects = number_tree_pdf("5 0 R");
+    for i in 5..=(4 + depth) {
+        objects.push(s(&format!("<< /Kids [{} 0 R] >>", i + 1)));
+    }
+    objects.push(s("<< /Nums [0 1] >>"));
+    let err = walk_numbers(&objects).expect_err("a 200-deep chain must be rejected");
+    assert!(
+        err.to_string().contains("deeper than"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn well_formed_number_tree_walks() {
+    // The guard must not reject a normal tree: root -> two leaves.
+    let mut objects = number_tree_pdf("5 0 R 6 0 R");
+    objects.push(s("<< /Nums [0 1 1 2] >>"));
+    objects.push(s("<< /Nums [2 3] >>"));
+    assert_eq!(walk_numbers(&objects).unwrap(), 3);
 }
 
 // ------------------------------------------------- 7.9.6 building a tree
