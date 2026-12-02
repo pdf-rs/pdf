@@ -166,18 +166,20 @@ fn name_tree_that_points_back_at_itself_is_rejected() {
     // (or the allocator) gave out.
     let err = walk_names(&name_tree_pdf("4 0 R")).expect_err("self-cycle must be rejected");
     assert!(
-        err.to_string().contains("more than once"),
+        err.to_string().contains("name tree: /Kids contains object 4 more than once"),
         "unexpected error: {err}"
     );
 }
 
 #[test]
 fn name_tree_cycle_between_two_nodes_is_rejected() {
+    // 4's /Kids is 5 and 5's /Kids is 4 again. Each node is entered before
+    // its own /Kids are followed, so the second visit to 5 is what is caught.
     let mut objects = name_tree_pdf("5 0 R");
     objects.push(s("<< /Kids [4 0 R] >>"));
     let err = walk_names(&objects).expect_err("cycle must be rejected");
     assert!(
-        err.to_string().contains("more than once"),
+        err.to_string().contains("name tree: /Kids contains object 5 more than once"),
         "unexpected error: {err}"
     );
 }
@@ -185,7 +187,9 @@ fn name_tree_cycle_between_two_nodes_is_rejected() {
 #[test]
 fn name_tree_depth_is_bounded() {
     // A straight 200-deep chain is not a cycle, but it is still deeper than
-    // any real file and must not exhaust the stack.
+    // any real file and must not exhaust the stack. The cap is a policy, not a
+    // crash fix — this chain never overflowed the stack — so the number is
+    // part of what the test pins down.
     let depth = 200;
     let mut objects = name_tree_pdf("5 0 R");
     for i in 5..=(4 + depth) {
@@ -194,7 +198,7 @@ fn name_tree_depth_is_bounded() {
     objects.push(s("<< /Names [(a) 1] >>"));
     let err = walk_names(&objects).expect_err("a 200-deep chain must be rejected");
     assert!(
-        err.to_string().contains("deeper than"),
+        err.to_string().contains("name tree: /Kids chain is deeper than 64"),
         "unexpected error: {err}"
     );
 }
@@ -239,18 +243,40 @@ fn number_tree_that_points_back_at_itself_is_rejected() {
     // (or the allocator) gave out.
     let err = walk_numbers(&number_tree_pdf("4 0 R")).expect_err("self-cycle must be rejected");
     assert!(
-        err.to_string().contains("more than once"),
+        err.to_string()
+            .contains("number tree: /Kids contains object 4 more than once"),
         "unexpected error: {err}"
     );
 }
 
 #[test]
 fn number_tree_cycle_between_two_nodes_is_rejected() {
+    // 4's /Kids is 5 and 5's /Kids is 4 again. Each node is entered before
+    // its own /Kids are followed, so the second visit to 5 is what is caught.
     let mut objects = number_tree_pdf("5 0 R");
     objects.push(s("<< /Kids [4 0 R] >>"));
     let err = walk_numbers(&objects).expect_err("cycle must be rejected");
     assert!(
-        err.to_string().contains("more than once"),
+        err.to_string()
+            .contains("number tree: /Kids contains object 5 more than once"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn number_tree_with_a_node_reached_twice_is_rejected() {
+    // The nodes of a tree each have one parent, so 5 and 6 may not both name 7
+    // in their /Kids. The guard remembers every node it has entered rather
+    // than just the current path, so such a DAG is rejected instead of being
+    // walked twice — by design, not as a side effect.
+    let mut objects = number_tree_pdf("5 0 R 6 0 R");
+    objects.push(s("<< /Kids [7 0 R] >>"));
+    objects.push(s("<< /Kids [7 0 R] >>"));
+    objects.push(s("<< /Nums [0 1] >>"));
+    let err = walk_numbers(&objects).expect_err("a node reached twice must be rejected");
+    assert!(
+        err.to_string()
+            .contains("number tree: /Kids contains object 7 more than once"),
         "unexpected error: {err}"
     );
 }
@@ -258,7 +284,9 @@ fn number_tree_cycle_between_two_nodes_is_rejected() {
 #[test]
 fn number_tree_depth_is_bounded() {
     // A straight 200-deep chain is not a cycle, but it is still deeper than
-    // any real file and must not exhaust the stack.
+    // any real file and must not exhaust the stack. The cap is a policy, not a
+    // crash fix — this chain never overflowed the stack — so the number is
+    // part of what the test pins down.
     let depth = 200;
     let mut objects = number_tree_pdf("5 0 R");
     for i in 5..=(4 + depth) {
@@ -267,7 +295,8 @@ fn number_tree_depth_is_bounded() {
     objects.push(s("<< /Nums [0 1] >>"));
     let err = walk_numbers(&objects).expect_err("a 200-deep chain must be rejected");
     assert!(
-        err.to_string().contains("deeper than"),
+        err.to_string()
+            .contains("number tree: /Kids chain is deeper than 64"),
         "unexpected error: {err}"
     );
 }
