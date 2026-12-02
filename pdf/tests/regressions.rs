@@ -14,7 +14,8 @@ use pdf::content::{parse_ops, serialize_ops, Op};
 use pdf::enc::{LZWFlateParams, StreamFilter};
 use pdf::file::{CachedFile, FileOptions, OpenMode, UpdateOptions};
 use pdf::object::{
-    ImageDict, ImageXObject, NameTree, NameTreeNode, NoResolve, Object, PlainRef, Stream, Updater,
+    ImageDict, ImageXObject, NameTree, NameTreeNode, NoResolve, Object, PlainRef, Resolve, Stream,
+    Updater,
 };
 use pdf::primitive::{PdfString, Primitive};
 
@@ -590,4 +591,63 @@ fn pdf_builder_does_not_use_object_0() {
     let mut builder = PdfBuilder::new(FileOptions::cached());
     let first = builder.create(Primitive::Integer(1)).expect("create");
     assert_eq!(first.get_ref().get_inner().id, 1);
+}
+
+#[test]
+fn in_place_update_reaches_an_object_stream_member() {
+    // 7.5.7: an object that lives in an object stream cannot be rewritten in
+    // the stream. `update_with` therefore used to give it a new number — while
+    // the catalog, or whichever dictionary named it, went on naming the old
+    // one, so the update was written and never seen again.
+    let mut file = load(&one_page_with_free_object_4("0"));
+    // A full rewrite packs the objects that are not streams into an object
+    // stream, which is exactly the situation: the catalog is now packed.
+    let packed = file.rebuild().expect("rebuild");
+    let mut file = FileOptions::cached().load(packed.clone()).expect("reload");
+
+    let root = file.trailer.root.get_ref().get_inner();
+    {
+        // The precondition: with the default options the object does move.
+        let mut probe = FileOptions::cached().load(packed.clone()).expect("reload");
+        let probe_root = probe.trailer.root.get_ref().get_inner();
+        let moved = probe
+            .update_with(probe_root, Primitive::Null, UpdateOptions::default())
+            .expect("update");
+        assert_ne!(
+            moved.get_ref().get_inner().id, probe_root.id,
+            "a packed object is expected to move without `in_place`"
+        );
+    }
+
+    let mut cat = match file.resolve(root).expect("catalog") {
+        Primitive::Dictionary(d) => d,
+        p => panic!("catalog is {:?}", p.get_debug_name()),
+    };
+    cat.insert("InPlaceProbe", Primitive::Integer(7));
+    let updated = file
+        .update_with(
+            root,
+            Primitive::Dictionary(cat),
+            UpdateOptions { in_place: true, ..Default::default() },
+        )
+        .expect("update");
+    assert_eq!(
+        updated.get_ref().get_inner().id,
+        root.id,
+        "the object must keep its number"
+    );
+
+    let bytes = file.rebuild().expect("rebuild again");
+    let reread = FileOptions::cached().load(bytes).expect("reload the output");
+    assert_eq!(reread.trailer.root.get_ref().get_inner(), root);
+    let cat = match reread.resolve(root).expect("catalog") {
+        Primitive::Dictionary(d) => d,
+        p => panic!("catalog is {:?}", p.get_debug_name()),
+    };
+    assert_eq!(
+        cat.get("InPlaceProbe"),
+        Some(&Primitive::Integer(7)),
+        "the update must be reachable through the trailer"
+    );
+    assert_eq!(reread.pages().count(), 1, "and the page tree still resolves");
 }
