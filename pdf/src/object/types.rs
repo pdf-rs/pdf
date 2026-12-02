@@ -2,7 +2,7 @@
 
 use datasize::DataSize;
 use prelude::Font;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate as pdf;
 use crate::content::deep_clone_op;
@@ -42,6 +42,56 @@ mods!(
     structtree,
     xobject
 );
+
+/// A `/Kids` chain deeper than this is treated as broken: 64 levels is far
+/// beyond what any writer produces, and it bounds the recursion.
+const MAX_KIDS_DEPTH: usize = 64;
+
+/// The guard a name tree (7.9.6) or a number tree (7.9.7) walks its `/Kids`
+/// with.
+///
+/// Both are trees in a well-formed file, but they are read straight out of the
+/// file, and `/Kids` may point back at a node that is already being visited.
+/// Without a guard that is an endless walk (and a stack overflow once the depth
+/// is reached), and with a wide node it is exponential.
+///
+/// `seen` holds every node that has been *entered*, not just the ones on the
+/// current path. A node that two parents share is rejected as well: the nodes
+/// of a tree each have one parent, and walking a DAG as a tree would visit the
+/// same entries twice. The depth, by contrast, is a real one — it is handed
+/// down by value, so siblings each start from the level of their parent.
+struct KidsWalk<'a> {
+    /// What a tree of this kind is called in the error ("name tree").
+    kind: &'a str,
+    seen: HashSet<ObjNr>,
+}
+
+impl<'a> KidsWalk<'a> {
+    fn new(kind: &'a str) -> Self {
+        KidsWalk {
+            kind,
+            seen: HashSet::new(),
+        }
+    }
+
+    /// Enter the child node `id` and return the depth left below it.
+    ///
+    /// The node is remembered before it is resolved, so the guard is in place
+    /// before the child's own `/Kids` are looked at.
+    fn enter(&mut self, id: ObjNr, depth: usize) -> Result<usize> {
+        if depth == 0 {
+            bail!(
+                "{}: /Kids chain is deeper than {MAX_KIDS_DEPTH}",
+                self.kind
+            );
+        }
+        if !self.seen.insert(id) {
+            bail!("{}: /Kids contains object {id} more than once", self.kind);
+        }
+        Ok(depth - 1)
+    }
+}
+
 /*
 use std::iter::once;
 use itertools::Either;
