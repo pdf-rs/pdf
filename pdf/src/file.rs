@@ -101,7 +101,12 @@ pub struct Storage<B, OC, SC, L> {
     log: L
 }
 
-const PDF_HEADER: &[u8] = b"%PDF-1.7\n";
+/// The opening bytes of a file this crate writes.
+///
+/// 7.5.2 asks for a line of four or more bytes above 127 right after the header
+/// line, so that a transfer which mangles high bytes is detectable. Readers must
+/// skip that comment; PDF/A (6.1.2) requires it.
+const PDF_HEADER: &[u8] = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n";
 
 /// How far past an object's known end a bounded read may go when the object
 /// does not end where the cross-reference table says it should. Small enough
