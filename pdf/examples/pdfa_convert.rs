@@ -24,7 +24,13 @@
 //!   font that is missing, and a substitute would redecode every string.
 //!
 //!     cargo run --example pdfa_convert -- in.pdf out.pdf [srgb.icc] \
-//!         [--with-id] [--fontmap map.txt] [--keep-version]
+//!         [--with-id] [--fontmap map.txt] [--fonts dir] [--keep-version]
+//!
+//! With `--fontmap` the pack is used for every font the map does not name. It
+//! is DejaVu, taken from <https://github.com/s3bk/pdf_fonts> (folder `dejavu`)
+//! rather than from this repository: `--fonts dir` or `$PDFA_FONTS` points at
+//! it, otherwise a `pdf_fonts` checkout beside this one and the usual Linux
+//! font directories are tried.
 
 use pdf::file::{FileOptions, UpdateOptions};
 use pdf::font::{Font, FontData, FontDescriptor, FontType};
@@ -96,27 +102,69 @@ fn embedded(font: &Font) -> bool {
 // ---------------------------------------------------------------------------
 // the font map
 
-/// The faces that ship with this example. They are DejaVu (Bitstream Vera
-/// licence, `pdfa_fonts/LICENSE.txt`), one family per generic class, and they
-/// are compiled in: a substituted file does not depend on what is installed
-/// where it runs. Bold is the only distinction the pack draws; an oblique
-/// request is served upright and the substitution says so.
-const PACK: &[(&str, &[u8])] = &[
-    ("sans", include_bytes!("pdfa_fonts/DejaVuSans.ttf")),
-    ("sans-bold", include_bytes!("pdfa_fonts/DejaVuSans-Bold.ttf")),
-    ("serif", include_bytes!("pdfa_fonts/DejaVuSerif.ttf")),
-    ("serif-bold", include_bytes!("pdfa_fonts/DejaVuSerif-Bold.ttf")),
-    ("mono", include_bytes!("pdfa_fonts/DejaVuSansMono.ttf")),
-    ("mono-bold", include_bytes!("pdfa_fonts/DejaVuSansMono-Bold.ttf")),
+/// Where the substitute faces come from: <https://github.com/s3bk/pdf_fonts>,
+/// folder `dejavu` (Bitstream Vera licence, `LICENSE.txt` beside the files).
+/// They are not part of this repository. One family per generic class, bold
+/// the only distinction the pack draws; an oblique request is served upright
+/// and the substitution says so.
+const PACK_URL: &str = "https://github.com/s3bk/pdf_fonts/tree/master/dejavu";
+
+/// `class[-bold]` to the face's file name in the pack.
+const FACES: &[(&str, &str)] = &[
+    ("sans", "DejaVuSans.ttf"),
+    ("sans-bold", "DejaVuSans-Bold.ttf"),
+    ("serif", "DejaVuSerif.ttf"),
+    ("serif-bold", "DejaVuSerif-Bold.ttf"),
+    ("mono", "DejaVuSansMono.ttf"),
+    ("mono-bold", "DejaVuSansMono-Bold.ttf"),
 ];
 
-fn pack_face(class: &str, bold: bool) -> &'static [u8] {
+/// The directory holding the pack: `$PDFA_FONTS` when it is set (and holds the
+/// faces), then a `pdf_fonts` checkout beside this one, then the places a
+/// DejaVu package installs to on Linux.
+fn pack_dir() -> Result<PathBuf, String> {
+    let has_pack = |dir: &Path| dir.join("DejaVuSerif.ttf").is_file();
+    if let Some(dir) = std::env::var_os("PDFA_FONTS") {
+        let dir = PathBuf::from(dir);
+        if has_pack(&dir) {
+            return Ok(dir);
+        }
+        return Err(format!(
+            "PDFA_FONTS={} does not hold the DejaVu faces (get them from {PACK_URL})",
+            dir.display()
+        ));
+    }
+    let candidates = [
+        "pdf_fonts/dejavu",
+        "../pdf_fonts/dejavu",
+        "../../pdf_fonts/dejavu",
+        "/usr/share/fonts/truetype/dejavu",
+        "/usr/share/fonts/dejavu",
+        "/usr/local/share/fonts/dejavu",
+    ];
+    for dir in candidates {
+        let dir = PathBuf::from(dir);
+        if has_pack(&dir) {
+            return Ok(dir);
+        }
+    }
+    Err(format!(
+        "no substitute fonts: set PDFA_FONTS to a directory with the DejaVu faces, \
+         or get them from {PACK_URL}"
+    ))
+}
+
+fn pack_face(class: &str, bold: bool) -> Result<Vec<u8>, String> {
     let key = if bold { format!("{class}-bold") } else { class.to_string() };
-    PACK.iter()
+    let name = FACES
+        .iter()
         .find(|(k, _)| *k == key)
-        .or_else(|| PACK.iter().find(|(k, _)| *k == class))
-        .map(|(_, b)| *b)
-        .unwrap_or(PACK[0].1)
+        .or_else(|| FACES.iter().find(|(k, _)| *k == class))
+        .map(|(_, name)| *name)
+        .unwrap_or(FACES[0].1);
+    let dir = pack_dir()?;
+    let path = dir.join(name);
+    std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))
 }
 
 fn pack_name(class: &str, bold: bool) -> &'static str {
@@ -149,14 +197,14 @@ enum Substitute {
 impl Substitute {
     fn name(&self) -> String {
         match self {
-            Substitute::Pack { class, bold } => format!("{} (bundled)", pack_name(class, *bold)),
+            Substitute::Pack { class, bold } => format!("{} (pack)", pack_name(class, *bold)),
             Substitute::File(p) => p.display().to_string(),
         }
     }
 
     fn read(&self) -> Result<Vec<u8>, String> {
         match self {
-            Substitute::Pack { class, bold } => Ok(pack_face(class, *bold).to_vec()),
+            Substitute::Pack { class, bold } => pack_face(class, *bold),
             Substitute::File(p) => {
                 std::fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))
             }
@@ -1596,6 +1644,13 @@ fn main() {
             "--with-id" => opts.with_id = true,
             "--keep-version" | "keep-version" => opts.keep_version = true,
             "--no-fonts" => opts.fontmap = None,
+            "--fonts" => match args.next() {
+                Some(dir) => std::env::set_var("PDFA_FONTS", dir),
+                None => {
+                    eprintln!("--fonts needs a directory");
+                    std::process::exit(2);
+                }
+            },
             "--fontmap" => match args.next() {
                 Some(path) => match FontMap::load(Path::new(&path)) {
                     Ok(map) => opts.fontmap = Some(map),
@@ -1615,7 +1670,7 @@ fn main() {
     let (Some(input), Some(output)) = (positional.first(), positional.get(1)) else {
         eprintln!(
             "usage: pdfa_convert in.pdf out.pdf [srgb.icc] [--with-id] \
-             [--fontmap map.txt] [--no-fonts] [--keep-version]"
+             [--fontmap map.txt] [--fonts dir] [--no-fonts] [--keep-version]"
         );
         std::process::exit(2);
     };
