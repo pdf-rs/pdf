@@ -80,6 +80,9 @@ zune-jpeg = { version = "0.5.15", default-features = false, features = ["neon"] 
 glob = "0.3.0"
 # the `read` example writes decoded images as PNG (issue #206)
 png = "0.17"
+# `pdfa_convert` reads a substitute font's metrics when it embeds one for a
+# font the file left out (issue #216).
+ttf-parser = "0.24"
 
 [[example]]
 name = "content"
