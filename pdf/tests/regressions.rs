@@ -14,8 +14,8 @@ use pdf::content::{parse_ops, serialize_ops, Op};
 use pdf::enc::{LZWFlateParams, StreamFilter};
 use pdf::file::{CachedFile, FileOptions, OpenMode, UpdateOptions};
 use pdf::object::{
-    ImageDict, ImageXObject, NameTree, NameTreeNode, NoResolve, NumberTree, Object, PlainRef,
-    Resolve, Stream, Updater,
+    Catalog, ImageDict, ImageXObject, NameTree, NameTreeNode, NoResolve, NumberTree, Object,
+    PlainRef, Resolve, Stream, Updater,
 };
 use pdf::primitive::{PdfString, Primitive};
 
@@ -752,4 +752,31 @@ fn in_place_update_reaches_an_object_stream_member() {
         "the update must be reachable through the trailer"
     );
     assert_eq!(reread.pages().count(), 1, "and the page tree still resolves");
+}
+
+// ----------------------------------------- 7.5.5 offsets with a leading prefix
+
+#[test]
+fn save_writes_header_relative_offsets_after_a_leading_prefix() {
+    // 7.5.5: cross-reference offsets are measured from the `%PDF-` header, not
+    // from the start of the file. A file with bytes before the header (a
+    // wrapper, a mail attachment, a concatenated stream) opens because the
+    // reader adds `start_offset` to every offset it reads; `save` used to write
+    // absolute positions into the appended section, so the saved file could
+    // not be reopened.
+    let prefix = b"% a comment before the header\n";
+    let mut prefixed = prefix.to_vec();
+    prefixed.extend_from_slice(&build_pdf(&one_page_with_free_object_4("90")));
+    let path = tmp_pdf("prefixed-save.pdf", &prefixed);
+    let out = path.with_extension("out.pdf");
+
+    let mut file = FileOptions::cached().open_owned(&path).expect("open the prefixed file");
+    assert_eq!(file.num_pages(), 1);
+    let catalog = Catalog::clone(&file.trailer.root);
+    file.update_catalog(catalog).expect("update the catalog");
+    file.save_to(&out).expect("save_to");
+
+    let reopened = FileOptions::cached().open(&out).expect("reopen the saved file");
+    assert_eq!(reopened.num_pages(), 1);
+    assert_eq!(reopened.get_page(0).expect("page").rotate(), 90);
 }
