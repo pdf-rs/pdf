@@ -1060,7 +1060,10 @@ where
         changes.sort_unstable_by_key(|&(id, _)| id);
 
         for &(&id, &(_name, ref primitive, gen)) in changes.iter() {
-            let pos = self.backend.len();
+            // Offsets in the cross-reference table are relative to the `%PDF-`
+            // header, which is not at the start of the file when bytes precede
+            // it. The reader adds `start_offset` to every offset it reads.
+            let pos = self.backend.len() - self.start_offset;
             self.refs.set(id, XRef::Raw { pos: pos as _, gen_nr: gen });
             writeln!(self.backend, "{id} {gen} obj")?;
             primitive.serialize(&mut self.backend)?;
@@ -1070,7 +1073,7 @@ where
             writeln!(self.backend, "endobj")?;
         }
 
-        let xref_pos = self.backend.len();
+        let xref_pos = self.backend.len() - self.start_offset;
         self.refs.set(xref_promise.get_inner().id, XRef::Raw { pos: xref_pos, gen_nr: 0 });
         // only write up to the xref stream obj id
         let stream = self.refs.write_stream(xref_promise.get_inner().id as usize + 1)?;
