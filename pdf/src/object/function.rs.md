@@ -41,4 +41,5 @@ Reviewed: 2026-11-06.
 
 - Type 2 (exponential) and type 3 (stitching) functions: `/C0`, `/C1`, `/N`, `/Bounds` (k−1
   entries), `/Encode` (2k numbers), subfunction output dimensionality.
-- Type 4 `PostScript` calculator functions: the operator set parsed by `PsFunc`.
+- Type 4 `PostScript` calculator functions: all operators of 7.10.5, and clipping to `/Domain`
+  and `/Range`.

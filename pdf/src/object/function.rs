@@ -92,6 +92,34 @@ impl StitchingFunction {
     }
 }
 
+/// Clip the value for dimension `i` to a `/Domain` or `/Range` (7.10.1)
+fn clip(x: f32, intervals: &[f32], i: usize) -> f32 {
+    match intervals.get(2 * i..2 * i + 2) {
+        Some(&[min, max]) => x.max(min).min(max),
+        _ => x,
+    }
+}
+
+/// Exact for multiples of 90 degrees, where the sine of the angle in radians is
+/// not quite 0. The sign of that error matters to `atan`, for example.
+fn sin_degrees(angle: f32) -> f32 {
+    match angle.rem_euclid(360.0) {
+        0.0 | 180.0 => 0.0,
+        90.0 => 1.0,
+        270.0 => -1.0,
+        a => (a as f64).to_radians().sin() as f32,
+    }
+}
+
+fn cos_degrees(angle: f32) -> f32 {
+    match angle.rem_euclid(360.0) {
+        90.0 | 270.0 => 0.0,
+        0.0 => 1.0,
+        180.0 => -1.0,
+        a => (a as f64).to_radians().cos() as f32,
+    }
+}
+
 #[derive(Debug, Clone, DataSize)]
 pub enum Function {
     Sampled(SampledFunction),
@@ -121,7 +149,14 @@ impl Function {
                 }
                 Ok(())
             }
-            Function::PostScript { ref func, .. } => func.exec(x, out),
+            Function::PostScript { ref func, ref domain, ref range } => {
+                let input: Vec<f32> = x.iter().enumerate().map(|(i, &x)| clip(x, domain, i)).collect();
+                func.exec(&input, out)?;
+                for (i, y) in out.iter_mut().enumerate() {
+                    *y = clip(*y, range, i);
+                }
+                Ok(())
+            }
             Function::Stitching(ref func) => func.apply(x, out),
             _ => bail!("unimplemted function {:?}", self),
         }
@@ -352,84 +387,340 @@ impl InterpolatedFunctionDim {
 pub enum PostScriptError {
     StackUnderflow,
     IncorrectStackSize,
+    TypeCheck,
+    UndefinedResult,
 }
+
+/// A calculator function (7.10.5)
 #[derive(Debug, Clone, DataSize)]
 pub struct PsFunc {
     pub ops: Vec<PsOp>,
 }
 
-macro_rules! op {
-    ($stack:ident; $($v:ident),* => $($e:expr),*) => ( {
-        $(let $v = $stack.pop().ok_or(PostScriptError::StackUnderflow)?;)*
-        $($stack.push($e);)*
-    } )
+/// An operand. The result of some operators depends on its type: `not` is
+/// logical for a boolean and bitwise for an integer.
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum PsValue {
+    Int(i32),
+    Real(f32),
+    Bool(bool),
+}
+impl PsValue {
+    fn real(self) -> Result<f32, PostScriptError> {
+        match self {
+            PsValue::Int(i) => Ok(i as f32),
+            PsValue::Real(r) => Ok(r),
+            PsValue::Bool(_) => Err(PostScriptError::TypeCheck),
+        }
+    }
+    fn int(self) -> Result<i32, PostScriptError> {
+        match self {
+            PsValue::Int(i) => Ok(i),
+            // Inputs are always real, so accept a real with an integer value
+            PsValue::Real(r) if r.fract() == 0.0 => Ok(r as i32),
+            _ => Err(PostScriptError::TypeCheck),
+        }
+    }
+    fn bool(self) -> Result<bool, PostScriptError> {
+        match self {
+            PsValue::Bool(b) => Ok(b),
+            _ => Err(PostScriptError::TypeCheck),
+        }
+    }
+}
+
+struct PsStack(Vec<PsValue>);
+impl PsStack {
+    fn push(&mut self, v: PsValue) {
+        self.0.push(v);
+    }
+    fn pop(&mut self) -> Result<PsValue, PostScriptError> {
+        self.0.pop().ok_or(PostScriptError::StackUnderflow)
+    }
+    /// Pop an operand that is a number of stack elements
+    fn pop_count(&mut self) -> Result<usize, PostScriptError> {
+        let n = usize::try_from(self.pop()?.int()?).map_err(|_| PostScriptError::IncorrectStackSize)?;
+        if n > self.0.len() {
+            return Err(PostScriptError::StackUnderflow);
+        }
+        Ok(n)
+    }
+    /// An operator with one number that keeps the type of the operand
+    fn unary(&mut self, int: impl Fn(i32) -> Option<i32>, real: impl Fn(f32) -> f32) -> Result<(), PostScriptError> {
+        let a = self.pop()?;
+        self.push(match a {
+            PsValue::Int(i) => int(i).map_or_else(|| PsValue::Real(real(i as f32)), PsValue::Int),
+            a => PsValue::Real(real(a.real()?)),
+        });
+        Ok(())
+    }
+    /// An operator with two numbers. The result is an integer if both are, unless it overflows.
+    fn binary(&mut self, int: impl Fn(i32, i32) -> Option<i32>, real: impl Fn(f32, f32) -> f32) -> Result<(), PostScriptError> {
+        let b = self.pop()?;
+        let a = self.pop()?;
+        if let (PsValue::Int(a), PsValue::Int(b)) = (a, b) {
+            if let Some(i) = int(a, b) {
+                self.push(PsValue::Int(i));
+                return Ok(());
+            }
+        }
+        self.push(PsValue::Real(real(a.real()?, b.real()?)));
+        Ok(())
+    }
+    fn real_op(&mut self, f: impl Fn(f32) -> f32) -> Result<(), PostScriptError> {
+        let a = self.pop()?.real()?;
+        self.push(PsValue::Real(f(a)));
+        Ok(())
+    }
+    fn int_op(&mut self, f: impl Fn(i32, i32) -> Option<i32>) -> Result<(), PostScriptError> {
+        let b = self.pop()?.int()?;
+        let a = self.pop()?.int()?;
+        self.push(PsValue::Int(f(a, b).ok_or(PostScriptError::UndefinedResult)?));
+        Ok(())
+    }
+    fn compare(&mut self, f: impl Fn(f32, f32) -> bool) -> Result<(), PostScriptError> {
+        let b = self.pop()?.real()?;
+        let a = self.pop()?.real()?;
+        self.push(PsValue::Bool(f(a, b)));
+        Ok(())
+    }
+    fn equal(&mut self) -> Result<bool, PostScriptError> {
+        Ok(match (self.pop()?, self.pop()?) {
+            (PsValue::Bool(b), PsValue::Bool(a)) => a == b,
+            (PsValue::Bool(_), _) | (_, PsValue::Bool(_)) => false,
+            (b, a) => a.real()? == b.real()?,
+        })
+    }
+    fn logical(&mut self, boolean: impl Fn(bool, bool) -> bool, int: impl Fn(i32, i32) -> i32) -> Result<(), PostScriptError> {
+        let b = self.pop()?;
+        let a = self.pop()?;
+        self.push(match (a, b) {
+            (PsValue::Bool(a), PsValue::Bool(b)) => PsValue::Bool(boolean(a, b)),
+            (a, b) => PsValue::Int(int(a.int()?, b.int()?)),
+        });
+        Ok(())
+    }
 }
 
 impl PsFunc {
-    fn exec_inner(&self, stack: &mut Vec<f32>) -> Result<(), PostScriptError> {
-        for &op in &self.ops {
+    fn exec_inner(&self, stack: &mut PsStack) -> Result<(), PostScriptError> {
+        // Jumps only go forward, so this ends.
+        let mut pc = 0;
+        while let Some(&op) = self.ops.get(pc) {
+            pc += 1;
             match op {
-                PsOp::Int(i) => stack.push(i as f32),
-                PsOp::Value(v) => stack.push(v),
-                PsOp::Dup => op!(stack; v => v, v),
-                PsOp::Exch => op!(stack; b, a => b, a),
-                PsOp::Add => op!(stack; b, a => a + b),
-                PsOp::Sub => op!(stack; b, a => a - b),
-                PsOp::Mul => op!(stack; b, a => a * b),
-                PsOp::Abs => op!(stack; a => a.abs()),
-                PsOp::Roll => {
-                    let j = stack.pop().ok_or(PostScriptError::StackUnderflow)? as isize;
-                    let n = stack.pop().ok_or(PostScriptError::StackUnderflow)? as usize;
-                    let start = stack.len().checked_sub(n).ok_or(PostScriptError::StackUnderflow)?;
-                    let slice = stack.get_mut(start..).ok_or(PostScriptError::IncorrectStackSize)?;
-                    if j > 0 {
-                        slice.rotate_right(j as usize);
+                PsOp::Int(i) => stack.push(PsValue::Int(i)),
+                PsOp::Value(v) => stack.push(PsValue::Real(v)),
+                PsOp::Bool(b) => stack.push(PsValue::Bool(b)),
+
+                PsOp::Abs => stack.unary(i32::checked_abs, f32::abs)?,
+                PsOp::Neg => stack.unary(i32::checked_neg, |a| -a)?,
+                PsOp::Ceiling => stack.unary(Some, f32::ceil)?,
+                PsOp::Floor => stack.unary(Some, f32::floor)?,
+                // A half is rounded up, also when it is negative
+                PsOp::Round => stack.unary(Some, |a| (a + 0.5).floor())?,
+                PsOp::Truncate => stack.unary(Some, f32::trunc)?,
+                PsOp::Add => stack.binary(i32::checked_add, |a, b| a + b)?,
+                PsOp::Sub => stack.binary(i32::checked_sub, |a, b| a - b)?,
+                PsOp::Mul => stack.binary(i32::checked_mul, |a, b| a * b)?,
+                PsOp::Div => stack.binary(|_, _| None, |a, b| a / b)?,
+                PsOp::Exp => stack.binary(|_, _| None, f32::powf)?,
+                PsOp::Atan => stack.binary(|_, _| None, |num, den| num.atan2(den).to_degrees().rem_euclid(360.0))?,
+                PsOp::Idiv => stack.int_op(i32::checked_div)?,
+                PsOp::Mod => stack.int_op(i32::checked_rem)?,
+                PsOp::Sqrt => stack.real_op(f32::sqrt)?,
+                PsOp::Sin => stack.real_op(sin_degrees)?,
+                PsOp::Cos => stack.real_op(cos_degrees)?,
+                PsOp::Ln => stack.real_op(f32::ln)?,
+                PsOp::Log => stack.real_op(f32::log10)?,
+                PsOp::Cvi => {
+                    let a = stack.pop()?;
+                    stack.push(match a {
+                        PsValue::Int(i) => PsValue::Int(i),
+                        a => PsValue::Int(a.real()? as i32),
+                    });
+                }
+                PsOp::Cvr => stack.real_op(|a| a)?,
+
+                PsOp::Eq => {
+                    let eq = stack.equal()?;
+                    stack.push(PsValue::Bool(eq));
+                }
+                PsOp::Ne => {
+                    let eq = stack.equal()?;
+                    stack.push(PsValue::Bool(!eq));
+                }
+                PsOp::Gt => stack.compare(|a, b| a > b)?,
+                PsOp::Ge => stack.compare(|a, b| a >= b)?,
+                PsOp::Lt => stack.compare(|a, b| a < b)?,
+                PsOp::Le => stack.compare(|a, b| a <= b)?,
+                PsOp::And => stack.logical(|a, b| a & b, |a, b| a & b)?,
+                PsOp::Or => stack.logical(|a, b| a | b, |a, b| a | b)?,
+                PsOp::Xor => stack.logical(|a, b| a ^ b, |a, b| a ^ b)?,
+                PsOp::Not => {
+                    let a = stack.pop()?;
+                    stack.push(match a {
+                        PsValue::Bool(b) => PsValue::Bool(!b),
+                        a => PsValue::Int(!a.int()?),
+                    });
+                }
+                PsOp::Bitshift => stack.int_op(|a, shift| {
+                    let n = shift.unsigned_abs();
+                    Some(if shift >= 0 {
+                        a.checked_shl(n).unwrap_or(0)
                     } else {
-                        slice.rotate_left(-j as usize);
-                    }
+                        (a as u32).checked_shr(n).unwrap_or(0) as i32
+                    })
+                })?,
+
+                PsOp::Pop => {
+                    stack.pop()?;
+                }
+                PsOp::Exch => {
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    stack.push(b);
+                    stack.push(a);
+                }
+                PsOp::Dup => {
+                    let a = stack.pop()?;
+                    stack.push(a);
+                    stack.push(a);
+                }
+                PsOp::Copy => {
+                    let n = stack.pop_count()?;
+                    let start = stack.0.len() - n;
+                    stack.0.extend_from_within(start..);
                 }
                 PsOp::Index => {
-                    let n = stack.pop().ok_or(PostScriptError::StackUnderflow)? as usize;
-                    if n >= stack.len() {
-                        return Err(PostScriptError::StackUnderflow);
-                    }
-                    let val = stack[stack.len() - n - 1];
-                    stack.push(val);
+                    let n = stack.pop_count()?;
+                    let at = stack.0.len().checked_sub(n + 1).ok_or(PostScriptError::StackUnderflow)?;
+                    stack.push(stack.0[at]);
                 }
-                PsOp::Cvr => {}
-                PsOp::Pop => {
-                    stack.pop().ok_or(PostScriptError::StackUnderflow)?;
+                PsOp::Roll => {
+                    let j = stack.pop()?.int()?;
+                    let n = stack.pop_count()?;
+                    if n > 0 {
+                        let start = stack.0.len() - n;
+                        // j may be negative or larger than n
+                        stack.0[start..].rotate_right((j as i64).rem_euclid(n as i64) as usize);
+                    }
+                }
+
+                PsOp::Jump(target) => pc = target,
+                PsOp::JumpIfFalse(target) => {
+                    if !stack.pop()?.bool()? {
+                        pc = target;
+                    }
                 }
             }
         }
         Ok(())
     }
     pub fn exec(&self, input: &[f32], output: &mut [f32]) -> Result<()> {
-        let mut stack = Vec::with_capacity(10);
-        stack.extend_from_slice(input);
+        let mut stack = PsStack(Vec::with_capacity(10));
+        stack.0.extend(input.iter().map(|&x| PsValue::Real(x)));
         match self.exec_inner(&mut stack) {
             Ok(()) => {}
             Err(_) => return Err(PdfError::PostScriptExec),
         }
-        if output.len() != stack.len() {
+        if output.len() != stack.0.len() {
             bail!(
                 "incorrect output length: expected {}, found {}.",
-                stack.len(),
+                stack.0.len(),
                 output.len()
             )
         }
-        output.copy_from_slice(&stack);
+        for (out, v) in output.iter_mut().zip(stack.0) {
+            *out = v.real().map_err(|_| PdfError::PostScriptExec)?;
+        }
         Ok(())
     }
     pub fn parse(s: &str) -> Result<Self, PdfError> {
-        let start = s.find('{').ok_or(PdfError::PostScriptParse)?;
-        let end = s.rfind('}').ok_or(PdfError::PostScriptParse)?;
+        let mut tokens = PsTokens { rest: s };
+        if tokens.next() != Some("{") {
+            return Err(PdfError::PostScriptParse);
+        }
 
-        let ops: Result<Vec<_>, _> = s[start + 1..end]
-            .split_ascii_whitespace()
-            .map(PsOp::parse)
-            .collect();
-        Ok(PsFunc { ops: ops? })
+        // `{` .. `}` belongs to the `if` or `ifelse` after it. The place before
+        // a block is kept for the jump over it, and so is the one after it.
+        struct Block {
+            start: usize,
+            end: usize,
+        }
+        const PLACEHOLDER: PsOp = PsOp::Jump(usize::MAX);
+        let mut ops = vec![];
+        let mut open = vec![];
+        let mut closed: Vec<Block> = vec![];
+        for token in tokens.by_ref() {
+            match token {
+                "{" => {
+                    open.push((ops.len(), std::mem::take(&mut closed)));
+                    ops.push(PLACEHOLDER);
+                }
+                "}" => {
+                    if !closed.is_empty() {
+                        return Err(PdfError::PostScriptParse);
+                    }
+                    match open.pop() {
+                        Some((start, before)) => {
+                            closed = before;
+                            closed.push(Block { start, end: ops.len() });
+                            ops.push(PLACEHOLDER);
+                        }
+                        None => return Ok(PsFunc { ops }),
+                    }
+                }
+                "if" => match closed[..] {
+                    [Block { start, end }] => {
+                        ops[start] = PsOp::JumpIfFalse(end + 1);
+                        ops[end] = PsOp::Jump(end + 1);
+                        closed.clear();
+                    }
+                    _ => return Err(PdfError::PostScriptParse),
+                },
+                "ifelse" => match closed[..] {
+                    [Block { start: start1, end: end1 }, Block { start: start2, end: end2 }] => {
+                        ops[start1] = PsOp::JumpIfFalse(start2);
+                        ops[end1] = PsOp::Jump(end2 + 1);
+                        ops[start2] = PsOp::Jump(start2 + 1);
+                        ops[end2] = PsOp::Jump(end2 + 1);
+                        closed.clear();
+                    }
+                    _ => return Err(PdfError::PostScriptParse),
+                },
+                _ if !closed.is_empty() => return Err(PdfError::PostScriptParse),
+                token => ops.push(PsOp::parse(token)?),
+            }
+        }
+        // the last `}` is missing
+        Err(PdfError::PostScriptParse)
+    }
+}
+
+/// The tokens of a calculator function. Braces don't need whitespace around them.
+struct PsTokens<'a> {
+    rest: &'a str,
+}
+impl<'a> Iterator for PsTokens<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        let whitespace = |c: char| c == '\0' || c.is_ascii_whitespace();
+        self.rest = self.rest.trim_start_matches(whitespace);
+        while self.rest.starts_with('%') {
+            let end = self.rest.find(['\r', '\n']).unwrap_or(self.rest.len());
+            self.rest = self.rest[end..].trim_start_matches(whitespace);
+        }
+        let len = match self.rest.chars().next()? {
+            '{' | '}' => 1,
+            _ => self
+                .rest
+                .find(|c| whitespace(c) || matches!(c, '{' | '}' | '%'))
+                .unwrap_or(self.rest.len()),
+        };
+        let (token, rest) = self.rest.split_at(len);
+        self.rest = rest;
+        Some(token)
     }
 }
 
@@ -437,40 +728,107 @@ impl PsFunc {
 pub enum PsOp {
     Int(i32),
     Value(f32),
-    Add,
-    Sub,
+    Bool(bool),
+    // arithmetic
     Abs,
+    Add,
+    Atan,
+    Ceiling,
+    Cos,
+    Cvi,
+    Cvr,
+    Div,
+    Exp,
+    Floor,
+    Idiv,
+    Ln,
+    Log,
+    Mod,
     Mul,
+    Neg,
+    Round,
+    Sin,
+    Sqrt,
+    Sub,
+    Truncate,
+    // relational, boolean and bitwise
+    And,
+    Bitshift,
+    Eq,
+    Ge,
+    Gt,
+    Le,
+    Lt,
+    Ne,
+    Not,
+    Or,
+    Xor,
+    // stack
+    Copy,
     Dup,
     Exch,
-    Roll,
     Index,
-    Cvr,
     Pop,
+    Roll,
+    /// Continue with the op at this index. `if` and `ifelse` are made of these two.
+    Jump(usize),
+    /// Pop a boolean, and continue with the op at this index if it is false.
+    JumpIfFalse(usize),
 }
 impl PsOp {
     pub fn parse(s: &str) -> Result<Self> {
         if let Ok(i) = s.parse::<i32>() {
-            Ok(PsOp::Int(i))
-        } else if let Ok(f) = s.parse::<f32>() {
-            Ok(PsOp::Value(f))
-        } else {
-            Ok(match s {
-                "add" => PsOp::Add,
-                "sub" => PsOp::Sub,
-                "abs" => PsOp::Abs,
-                "mul" => PsOp::Mul,
-                "dup" => PsOp::Dup,
-                "exch" => PsOp::Exch,
-                "roll" => PsOp::Roll,
-                "index" => PsOp::Index,
-                "cvr" => PsOp::Cvr,
-                "pop" => PsOp::Pop,
-                _ => {
-                    bail!("unimplemented op {}", s);
-                }
-            })
+            return Ok(PsOp::Int(i));
         }
+        // `f32::from_str` also takes words like "inf"
+        if s.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.')) {
+            if let Ok(f) = s.parse::<f32>() {
+                return Ok(PsOp::Value(f));
+            }
+        }
+        Ok(match s {
+            "true" => PsOp::Bool(true),
+            "false" => PsOp::Bool(false),
+            "abs" => PsOp::Abs,
+            "add" => PsOp::Add,
+            "atan" => PsOp::Atan,
+            "ceiling" => PsOp::Ceiling,
+            "cos" => PsOp::Cos,
+            "cvi" => PsOp::Cvi,
+            "cvr" => PsOp::Cvr,
+            "div" => PsOp::Div,
+            "exp" => PsOp::Exp,
+            "floor" => PsOp::Floor,
+            "idiv" => PsOp::Idiv,
+            "ln" => PsOp::Ln,
+            "log" => PsOp::Log,
+            "mod" => PsOp::Mod,
+            "mul" => PsOp::Mul,
+            "neg" => PsOp::Neg,
+            "round" => PsOp::Round,
+            "sin" => PsOp::Sin,
+            "sqrt" => PsOp::Sqrt,
+            "sub" => PsOp::Sub,
+            "truncate" => PsOp::Truncate,
+            "and" => PsOp::And,
+            "bitshift" => PsOp::Bitshift,
+            "eq" => PsOp::Eq,
+            "ge" => PsOp::Ge,
+            "gt" => PsOp::Gt,
+            "le" => PsOp::Le,
+            "lt" => PsOp::Lt,
+            "ne" => PsOp::Ne,
+            "not" => PsOp::Not,
+            "or" => PsOp::Or,
+            "xor" => PsOp::Xor,
+            "copy" => PsOp::Copy,
+            "dup" => PsOp::Dup,
+            "exch" => PsOp::Exch,
+            "index" => PsOp::Index,
+            "pop" => PsOp::Pop,
+            "roll" => PsOp::Roll,
+            _ => bail!("unimplemented op {}", s),
+        })
     }
 }
 
@@ -493,6 +851,104 @@ mod tests {
         d.insert("C1", nums(&[c1]));
         d.insert("N", Primitive::Number(1.0));
         Primitive::Dictionary(d)
+    }
+
+    fn calculate(program: &str, input: &[f32], n_out: usize) -> Result<Vec<f32>> {
+        let mut out = vec![0.0; n_out];
+        PsFunc::parse(program)?.exec(input, &mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn calculator_operators() {
+        for (program, want) in [
+            ("-3 abs", 3.0),
+            ("3 4 add 2 sub 1.5 mul", 7.5),
+            ("7 2 div", 3.5),
+            ("-7 2 idiv", -3.0),
+            ("-5 3 mod", -2.0),
+            ("4.5 neg", -4.5),
+            ("-6.5 round", -6.0),
+            ("-4.8 ceiling", -4.0),
+            ("-4.8 floor", -5.0),
+            ("-4.8 truncate", -4.0),
+            ("16 sqrt", 4.0),
+            ("30 sin", 0.5),
+            ("60 cos", 0.5),
+            ("-100 0 atan", 270.0),
+            // not a tiny negative number, which would give 360
+            ("270 cos 1 atan", 0.0),
+            ("-180 sin 1 atan", 0.0),
+            ("9 0.5 exp", 3.0),
+            ("1 ln", 0.0),
+            ("1000 log", 3.0),
+            ("-47.8 cvi", -47.0),
+            ("99 1 and", 1.0),
+            ("9 5 or", 13.0),
+            ("7 3 xor", 4.0),
+            ("52 not", -53.0),
+            ("7 3 bitshift", 56.0),
+            ("142 -3 bitshift", 17.0),
+            ("1 1.0 eq {1} {2} ifelse", 1.0),
+            ("1 2 ne 3 2 gt and 2 2 ge and {1} {2} ifelse", 1.0),
+            ("1 2 lt not 2 2 le xor{1}{2}ifelse", 1.0),
+            ("true false or {1} {2} ifelse", 1.0),
+            ("5 3 4 lt {pop 6} if", 6.0),
+            ("5 3 4 gt {pop 6} if", 5.0),
+            ("1 2 gt {1} {3 4 lt {2} {3} ifelse} ifelse", 2.0),
+            ("1 % a comment }\n2 add", 3.0),
+        ] {
+            let got = calculate(&format!("{{ {program} }}"), &[], 1).unwrap_or_else(|e| panic!("{program}: {e:?}"));
+            assert!((got[0] - want).abs() < 1e-4, "{program}: got {}, want {want}", got[0]);
+        }
+    }
+
+    #[test]
+    fn calculator_stack_operators() {
+        for (program, want) in [
+            ("{exch}", &[1.0, 3.0, 2.0][..]),
+            ("{2 copy}", &[1.0, 2.0, 3.0, 2.0, 3.0]),
+            ("{2 index}", &[1.0, 2.0, 3.0, 1.0]),
+            ("{dup pop}", &[1.0, 2.0, 3.0]),
+            ("{3 -1 roll}", &[2.0, 3.0, 1.0]),
+            ("{3 1 roll}", &[3.0, 1.0, 2.0]),
+            // more than a whole turn
+            ("{3 4 roll}", &[3.0, 1.0, 2.0]),
+            ("{3 -4 roll}", &[2.0, 3.0, 1.0]),
+            ("{0 1 roll}", &[1.0, 2.0, 3.0]),
+        ] {
+            assert_eq!(calculate(program, &[1.0, 2.0, 3.0], want.len()).unwrap(), want, "{program}");
+        }
+    }
+
+    #[test]
+    fn invalid_calculator_functions_are_errors() {
+        for program in [
+            "", "1", "{1", "{1 {2} }", "{{1} if", "{true {1} ifelse}", "{true {1} 2 if}", "{inf}", "{foo}",
+            "{add}", "{1 0 idiv}", "{1 0 mod}", "{1 {2} if}", "{true}", "{4 1 roll}", "{-1 copy}", "{0 index}", "{0.5 1 and}",
+        ] {
+            assert!(calculate(program, &[], 1).is_err(), "{program}");
+        }
+    }
+
+    #[test]
+    fn calculator_function_clips_to_domain_and_range() {
+        let mut d = Dictionary::new();
+        d.insert("FunctionType", Primitive::Integer(4));
+        d.insert("Domain", nums(&[0.0, 1.0]));
+        d.insert("Range", nums(&[0.0, 1.0, 0.0, 5.0]));
+        let data = b"{dup 3 mul exch}";
+        d.insert("Length", Primitive::Integer(data.len() as i64));
+        let stream = PdfStream {
+            info: d,
+            inner: StreamInner::Pending { data: Arc::from(&data[..]) },
+        };
+        let f = Function::from_primitive(Primitive::Stream(stream), &NoResolve).unwrap();
+        let mut out = [0.0; 2];
+        for (x, want) in [(0.25, [0.75, 0.25]), (0.5, [1.0, 0.5]), (2.0, [1.0, 1.0]), (-1.0, [0.0, 0.0])] {
+            f.apply(&[x], &mut out).unwrap();
+            assert_eq!(out, want, "x = {x}");
+        }
     }
 
     #[test]
