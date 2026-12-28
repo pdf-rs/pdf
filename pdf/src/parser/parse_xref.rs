@@ -15,14 +15,25 @@ fn parse_xref_section_from_stream(first_id: u32, mut num_entries: usize, width: 
     if w0 >= 20 || w1 >= 20 || w2 >= 20 {
         bail!("XRref widths far too large");
     }
+    let entry_width = w0 + w1 + w2;
+    if entry_width == 0 {
+        bail!("xref stream entry width is zero");
+    }
 
-    if try_opt!(num_entries.checked_mul(w0 + w1 + w2)) > data.len() {
+    if try_opt!(num_entries.checked_mul(entry_width)) > data.len() {
         if resolve.options().allow_xref_error {
             warn!("not enough xref data. truncating.");
-            num_entries = data.len() / (w0 + w1 + w2);
+            num_entries = data.len() / entry_width;
         } else {
             bail!("not enough xref data");
         }
+    }
+    // A section spanning more than MAX_ID objects would be rejected a bit later
+    // anyway by XRefTable::add_entries_from ("too many objects"), so capping
+    // here bounds the allocation to at most MAX_ID entries even when the
+    // decoded stream is large.
+    if num_entries > crate::backend::MAX_ID as usize {
+        bail!("too many objects");
     }
     for _ in 0..num_entries {
         // println!("{:?}", &data[.. width.iter().map(|&i| i as usize).sum()]);
