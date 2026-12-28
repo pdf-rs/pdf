@@ -478,15 +478,20 @@ impl PsStack {
         self.push(PsValue::Int(f(a, b).ok_or(PostScriptError::UndefinedResult)?));
         Ok(())
     }
-    fn compare(&mut self, f: impl Fn(f32, f32) -> bool) -> Result<(), PostScriptError> {
-        let b = self.pop()?.real()?;
-        let a = self.pop()?.real()?;
-        self.push(PsValue::Bool(f(a, b)));
+    /// Large integers are not exact as f32, so two integers are compared as such.
+    fn compare(&mut self, int: impl Fn(&i32, &i32) -> bool, real: impl Fn(&f32, &f32) -> bool) -> Result<(), PostScriptError> {
+        let b = self.pop()?;
+        let a = self.pop()?;
+        self.push(PsValue::Bool(match (a, b) {
+            (PsValue::Int(a), PsValue::Int(b)) => int(&a, &b),
+            (a, b) => real(&a.real()?, &b.real()?),
+        }));
         Ok(())
     }
     fn equal(&mut self) -> Result<bool, PostScriptError> {
         Ok(match (self.pop()?, self.pop()?) {
             (PsValue::Bool(b), PsValue::Bool(a)) => a == b,
+            (PsValue::Int(b), PsValue::Int(a)) => a == b,
             (PsValue::Bool(_), _) | (_, PsValue::Bool(_)) => false,
             (b, a) => a.real()? == b.real()?,
         })
@@ -517,8 +522,8 @@ impl PsFunc {
                 PsOp::Neg => stack.unary(i32::checked_neg, |a| -a)?,
                 PsOp::Ceiling => stack.unary(Some, f32::ceil)?,
                 PsOp::Floor => stack.unary(Some, f32::floor)?,
-                // A half is rounded up, also when it is negative
-                PsOp::Round => stack.unary(Some, |a| (a + 0.5).floor())?,
+                // A half is rounded up, also when it is negative. The sum is not exact as f32.
+                PsOp::Round => stack.unary(Some, |a| (a as f64 + 0.5).floor() as f32)?,
                 PsOp::Truncate => stack.unary(Some, f32::trunc)?,
                 PsOp::Add => stack.binary(i32::checked_add, |a, b| a + b)?,
                 PsOp::Sub => stack.binary(i32::checked_sub, |a, b| a - b)?,
@@ -550,10 +555,10 @@ impl PsFunc {
                     let eq = stack.equal()?;
                     stack.push(PsValue::Bool(!eq));
                 }
-                PsOp::Gt => stack.compare(|a, b| a > b)?,
-                PsOp::Ge => stack.compare(|a, b| a >= b)?,
-                PsOp::Lt => stack.compare(|a, b| a < b)?,
-                PsOp::Le => stack.compare(|a, b| a <= b)?,
+                PsOp::Gt => stack.compare(i32::gt, f32::gt)?,
+                PsOp::Ge => stack.compare(i32::ge, f32::ge)?,
+                PsOp::Lt => stack.compare(i32::lt, f32::lt)?,
+                PsOp::Le => stack.compare(i32::le, f32::le)?,
                 PsOp::And => stack.logical(|a, b| a & b, |a, b| a & b)?,
                 PsOp::Or => stack.logical(|a, b| a | b, |a, b| a | b)?,
                 PsOp::Xor => stack.logical(|a, b| a ^ b, |a, b| a ^ b)?,
@@ -643,7 +648,8 @@ impl PsFunc {
         }
 
         // `{` .. `}` belongs to the `if` or `ifelse` after it. The place before
-        // a block is kept for the jump over it, and so is the one after it.
+        // the first block is kept for the jump over it, and the place after it
+        // for the jump over the second one.
         struct Block {
             start: usize,
             end: usize,
@@ -652,11 +658,14 @@ impl PsFunc {
         let mut ops = vec![];
         let mut open = vec![];
         let mut closed: Vec<Block> = vec![];
-        for token in tokens.by_ref() {
+        while let Some(token) = tokens.next() {
             match token {
                 "{" => {
+                    let first = closed.is_empty();
                     open.push((ops.len(), std::mem::take(&mut closed)));
-                    ops.push(PLACEHOLDER);
+                    if first {
+                        ops.push(PLACEHOLDER);
+                    }
                 }
                 "}" => {
                     if !closed.is_empty() {
@@ -668,13 +677,15 @@ impl PsFunc {
                             closed.push(Block { start, end: ops.len() });
                             ops.push(PLACEHOLDER);
                         }
-                        None => return Ok(PsFunc { ops }),
+                        None if tokens.next().is_none() => return Ok(PsFunc { ops }),
+                        None => return Err(PdfError::PostScriptParse),
                     }
                 }
                 "if" => match closed[..] {
                     [Block { start, end }] => {
-                        ops[start] = PsOp::JumpIfFalse(end + 1);
-                        ops[end] = PsOp::Jump(end + 1);
+                        ops[start] = PsOp::JumpIfFalse(end);
+                        // nothing to jump over
+                        ops.pop();
                         closed.clear();
                     }
                     _ => return Err(PdfError::PostScriptParse),
@@ -682,9 +693,8 @@ impl PsFunc {
                 "ifelse" => match closed[..] {
                     [Block { start: start1, end: end1 }, Block { start: start2, end: end2 }] => {
                         ops[start1] = PsOp::JumpIfFalse(start2);
-                        ops[end1] = PsOp::Jump(end2 + 1);
-                        ops[start2] = PsOp::Jump(start2 + 1);
-                        ops[end2] = PsOp::Jump(end2 + 1);
+                        ops[end1] = PsOp::Jump(end2);
+                        ops.pop();
                         closed.clear();
                     }
                     _ => return Err(PdfError::PostScriptParse),
@@ -869,6 +879,8 @@ mod tests {
             ("-5 3 mod", -2.0),
             ("4.5 neg", -4.5),
             ("-6.5 round", -6.0),
+            // the largest number below 0.5
+            ("0.49999997 round", 0.0),
             ("-4.8 ceiling", -4.0),
             ("-4.8 floor", -5.0),
             ("-4.8 truncate", -4.0),
@@ -893,9 +905,16 @@ mod tests {
             ("1 2 ne 3 2 gt and 2 2 ge and {1} {2} ifelse", 1.0),
             ("1 2 lt not 2 2 le xor{1}{2}ifelse", 1.0),
             ("true false or {1} {2} ifelse", 1.0),
+            // the same number as f32
+            ("16777217 16777216 gt {1} {2} ifelse", 1.0),
+            ("16777217 16777216 le {1} {2} ifelse", 2.0),
+            ("16777217 16777216 eq {1} {2} ifelse", 2.0),
+            ("16777217 16777216 ne {1} {2} ifelse", 1.0),
             ("5 3 4 lt {pop 6} if", 6.0),
             ("5 3 4 gt {pop 6} if", 5.0),
             ("1 2 gt {1} {3 4 lt {2} {3} ifelse} ifelse", 2.0),
+            ("1 true {true {pop 2} if} {pop 3} ifelse 4 mul", 8.0),
+            ("1 false {pop 2} {true {pop 3} if} ifelse 4 mul", 12.0),
             ("1 % a comment }\n2 add", 3.0),
         ] {
             let got = calculate(&format!("{{ {program} }}"), &[], 1).unwrap_or_else(|e| panic!("{program}: {e:?}"));
@@ -922,9 +941,24 @@ mod tests {
     }
 
     #[test]
+    fn calculator_ignores_whitespace_and_comments_after_the_end() {
+        for program in ["{1}", "{1}\r\n", "{1} \0", "{1} % {2}"] {
+            assert_eq!(calculate(program, &[], 1).unwrap(), [1.0], "{program:?}");
+        }
+    }
+
+    // Only the jumps that are needed
+    #[test]
+    fn calculator_jumps() {
+        let ops = |program| format!("{:?}", PsFunc::parse(program).unwrap().ops);
+        assert_eq!(ops("{true {1} if 2}"), "[Bool(true), JumpIfFalse(3), Int(1), Int(2)]");
+        assert_eq!(ops("{true {1} {2} ifelse 3}"), "[Bool(true), JumpIfFalse(4), Int(1), Jump(5), Int(2), Int(3)]");
+    }
+
+    #[test]
     fn invalid_calculator_functions_are_errors() {
         for program in [
-            "", "1", "{1", "{1 {2} }", "{{1} if", "{true {1} ifelse}", "{true {1} 2 if}", "{inf}", "{foo}",
+            "", "1", "{1", "{1 {2} }", "{1} 2", "{1} {2} if", "{1}}", "{{1} if", "{true {1} ifelse}", "{true {1} 2 if}", "{inf}", "{foo}",
             "{add}", "{1 0 idiv}", "{1 0 mod}", "{1 {2} if}", "{true}", "{4 1 roll}", "{-1 copy}", "{0 index}", "{0.5 1 and}",
         ] {
             assert!(calculate(program, &[], 1).is_err(), "{program}");
