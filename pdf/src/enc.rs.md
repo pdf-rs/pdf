@@ -74,7 +74,8 @@ the data itself and set the filter.
 
 - ASCII85: `z` shorthand, partial final group (n chars → n-1 bytes), `~>` terminator with
   nothing after it, whitespace skipping (7.4.3).
-- LZW: 9-12 bit codes, `EarlyChange 0/1` mapped onto weezl's TIFF size switch (7.4.4.2).
+- LZW: 9-12 bit codes (weezl wants the symbol size, 8), `EarlyChange 0/1` mapped onto weezl's
+  TIFF size switch (7.4.4.2), predictors as for Flate (7.4.4.4).
 - RunLength: length 0-127 literal, 129-255 repeat, `EOD = 128` (7.4.5).
 - `/Filter` may be a name or an array, `/DecodeParms` may be null or an array with null holes
   (7.4.2) — handled in `object/stream.rs::StreamInfo::from_primitive`, including `/FFilter`

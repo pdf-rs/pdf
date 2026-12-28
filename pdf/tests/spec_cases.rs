@@ -1610,3 +1610,54 @@ fn c36_encoding_differences_with_bad_code_does_not_panic() {
     );
 }
 
+
+/// The filter `/LZWDecode` with the given `/DecodeParms`.
+fn lzw_filter(params: &[(&str, i64)]) -> pdf::enc::StreamFilter {
+    let mut dict = pdf::primitive::Dictionary::new();
+    for &(key, value) in params {
+        dict.insert(key, Primitive::Integer(value));
+    }
+    pdf::enc::StreamFilter::from_kind_and_params("LZWDecode", dict, &NoResolve).unwrap()
+}
+
+#[test]
+fn c37_lzw_codes_start_at_9_bits() {
+    // The example of 7.4.4.2
+    let plain = [45, 45, 45, 45, 45, 65, 45, 45, 45, 66];
+    let encoded = [0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01];
+    let filter = lzw_filter(&[]);
+    let opts = ParseOptions::strict();
+    assert_eq!(pdf::enc::decode(&encoded, &filter, &opts).unwrap(), plain);
+    assert_eq!(pdf::enc::encode(&plain, &filter).unwrap(), encoded);
+}
+
+#[test]
+fn c38_lzw_all_code_lengths() {
+    // Enough distinct sequences to reach the 12 bit codes and a full table
+    let plain: Vec<u8> = (0..20_000_u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
+    let opts = ParseOptions::strict();
+    for early_change in [0, 1] {
+        let filter = lzw_filter(&[("EarlyChange", early_change)]);
+        let encoded = pdf::enc::encode(&plain, &filter).unwrap();
+        assert!(pdf::enc::decode(&encoded, &filter, &opts).unwrap() == plain);
+    }
+}
+
+#[test]
+fn c39_lzw_predictor() {
+    // 7.4.4.4: the predictors apply to LZW as they do to Flate.
+    let opts = ParseOptions::strict();
+    let no_predictor = lzw_filter(&[]);
+
+    // PNG: row 1 is stored as it is, row 2 is the difference to the row above
+    let png = pdf::enc::encode(&[0, 1, 2, 3, 2, 1, 1, 1], &no_predictor).unwrap();
+    let filter = lzw_filter(&[("Predictor", 12), ("Columns", 3)]);
+    assert_eq!(pdf::enc::decode(&png, &filter, &opts).unwrap(), [1, 2, 3, 2, 3, 4]);
+
+    let tiff = pdf::enc::encode(&[10, 10, 5, 1], &no_predictor).unwrap();
+    let filter = lzw_filter(&[("Predictor", 2), ("Columns", 2)]);
+    assert_eq!(pdf::enc::decode(&tiff, &filter, &opts).unwrap(), [10, 20, 5, 6]);
+
+    // Writing is not supported, and must not produce data without a predictor
+    assert!(pdf::enc::encode(&[1, 2], &filter).is_err());
+}

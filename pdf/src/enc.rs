@@ -563,29 +563,38 @@ impl std::io::Write for SizeLimitedWriter<'_> {
 
 pub fn lzw_decode(data: &[u8], params: &LZWFlateParams, options: &ParseOptions) -> Result<Vec<u8>> {
     use weezl::{BitOrder, decode::Decoder};
-    let mut out = vec![];
 
-    let mut decoder = if params.early_change != 0 {
-        Decoder::with_tiff_size_switch(BitOrder::Msb, 9)
-    } else {
-        Decoder::new(BitOrder::Msb, 9)
-    };
+    decode_with_predictor(data, params, options, |data| {
+        let mut out = vec![];
 
-    let mut writer = SizeLimitedWriter { buf: &mut out, limit: options.object_size_limit };
-    decoder
-        .into_stream(&mut writer)
-        .decode_all(data).status?;
-    check_limits!(out.len(), options.object_size_limit);
-    Ok(out)
+        // weezl takes the size of a symbol, not of the first code. The symbols
+        // are bytes, so the codes start at 9 bits (7.4.4.2).
+        let mut decoder = if params.early_change != 0 {
+            Decoder::with_tiff_size_switch(BitOrder::Msb, 8)
+        } else {
+            Decoder::new(BitOrder::Msb, 8)
+        };
+
+        let mut writer = SizeLimitedWriter { buf: &mut out, limit: options.object_size_limit };
+        decoder
+            .into_stream(&mut writer)
+            .decode_all(data).status?;
+        check_limits!(out.len(), options.object_size_limit);
+        Ok(out)
+    })
 }
 fn lzw_encode(data: &[u8], params: &LZWFlateParams) -> Result<Vec<u8>> {
     use weezl::{BitOrder, encode::Encoder};
     let mut encoder;
 
+    if params.predictor != 1 {
+        bail!("LZWDecode: encoding with Predictor {} is not implemented", params.predictor);
+    }
+    // The symbol size, as in `lzw_decode`
     if params.early_change == 0 {
-        encoder = Encoder::new(BitOrder::Msb, 9);
+        encoder = Encoder::new(BitOrder::Msb, 8);
     } else {
-        encoder = Encoder::with_tiff_size_switch(BitOrder::Msb, 9);
+        encoder = Encoder::with_tiff_size_switch(BitOrder::Msb, 8);
     }
     let compressed = encoder.encode(data).unwrap();
     Ok(compressed)
