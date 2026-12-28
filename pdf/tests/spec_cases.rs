@@ -1661,3 +1661,17 @@ fn c39_lzw_predictor() {
     // Writing is not supported, and must not produce data without a predictor
     assert!(pdf::enc::encode(&[1, 2], &filter).is_err());
 }
+
+#[test]
+fn c40_flate_encode_rejects_predictor() {
+    // Flate encode writes a plain zlib stream, so a /Predictor would describe
+    // data it never filtered; that is an error, as it is for LZW.
+    let mut dict = pdf::primitive::Dictionary::new();
+    dict.insert("Predictor", Primitive::Integer(12));
+    let filter = pdf::enc::StreamFilter::from_kind_and_params("FlateDecode", dict, &NoResolve).unwrap();
+    assert!(pdf::enc::encode(&[1, 2, 3], &filter).is_err());
+
+    let plain = pdf::enc::StreamFilter::FlateDecode(Default::default());
+    let encoded = pdf::enc::encode(&[1, 2, 3], &plain).unwrap();
+    assert_eq!(pdf::enc::decode(&encoded, &plain, &ParseOptions::strict()).unwrap(), [1, 2, 3]);
+}

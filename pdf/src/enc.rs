@@ -481,18 +481,14 @@ fn tiff_unpredict(data: &mut [u8], stride: usize, columns: usize, n_components: 
     }
     Ok(())
 }
-fn flate_encode(data: &[u8], params: &LZWFlateParams) -> Vec<u8> {
-    if params.predictor == 1 {
-        use libflate::zlib::Encoder;
-        let mut encoder = Encoder::new(vec![]).unwrap();
-        encoder.write_all(data).unwrap();
-        encoder.finish().unwrap().0
-    } else {
-        use libflate::deflate::Encoder;
-        let mut encoder = Encoder::new(Vec::new());
-        encoder.write_all(data).unwrap();
-        encoder.finish().unwrap().0
+fn flate_encode(data: &[u8], params: &LZWFlateParams) -> Result<Vec<u8>> {
+    if params.predictor != 1 {
+        bail!("Flate encode: Predictor {} is not implemented", params.predictor);
     }
+    use libflate::zlib::Encoder;
+    let mut encoder = Encoder::new(vec![]).unwrap();
+    encoder.write_all(data).unwrap();
+    Ok(encoder.finish().unwrap().0)
 }
 
 pub fn dct_decode(data: &[u8], _params: &DCTDecodeParams, options: &ParseOptions) -> Result<Vec<u8>> {
@@ -588,7 +584,7 @@ fn lzw_encode(data: &[u8], params: &LZWFlateParams) -> Result<Vec<u8>> {
     let mut encoder;
 
     if params.predictor != 1 {
-        bail!("LZWDecode: encoding with Predictor {} is not implemented", params.predictor);
+        bail!("LZW encode: Predictor {} is not implemented", params.predictor);
     }
     // The symbol size, as in `lzw_decode`
     if params.early_change == 0 {
@@ -745,7 +741,7 @@ pub fn encode(data: &[u8], filter: &StreamFilter) -> Result<Vec<u8>> {
         StreamFilter::ASCIIHexDecode => Ok(encode_hex(data)),
         StreamFilter::ASCII85Decode => Ok(encode_85(data)),
         StreamFilter::LZWDecode(ref params) => lzw_encode(data, params),
-        StreamFilter::FlateDecode (ref params) => Ok(flate_encode(data, params)),
+        StreamFilter::FlateDecode (ref params) => flate_encode(data, params),
         // Writing DCT/CCITT/JPX/JBIG2/RunLength/Crypt encoded data is not
         // implemented; report it instead of panicking on a user request.
         _ => bail!("encoding with {filter:?} is not implemented"),

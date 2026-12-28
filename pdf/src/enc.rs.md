@@ -39,7 +39,9 @@ are regression guards, not evidence of a bug.
   `ceil(Colors * BitsPerComponent / 8)` bytes. Fixed. Any 1/2/4-bit image or object stream with
   a predictor decoded to garbage before.
 - **Encoding is mostly unimplemented** (`encode()`): DCT, CCITT, JPX, JBIG2, RunLength and Crypt
-  return an error (the local macro, so no panic). Only ASCIIHex, ASCII85, LZW, Flate exist (7.4).
+  return an error (the local macro, so no panic). Only ASCIIHex, ASCII85, LZW, Flate exist (7.4),
+  and the LZW/Flate encoders reject `Predictor != 1` instead of writing streams the predictor
+  was never applied to (`c39`, `c40`).
 - **JPX/JBIG2 need an external decoder** (`set_jpx_decoder`/`set_jbig2_decoder`); unset →
   `"decoder not set"` error, so 7.4.7/7.4.8 images are unreadable in a default build.
 - **`JBIG2Globals`** streams are prepended to the page stream with a synthetic file header; the
