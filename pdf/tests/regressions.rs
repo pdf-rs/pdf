@@ -365,8 +365,9 @@ fn inline_image_survives_a_rewrite() {
     // 8.9.7: an inline image has no /Length; its data ends at `EI`. The writer
     // used to `unimplemented!()` here, so no page with an inline image on it
     // could be copied. The sample pair `45 49` spells `EI` once decoded, which
-    // is exactly the case the hex encoding has to keep safe.
-    let content = b"q\nBI /W 2 /H 1 /CS /DeviceGray /BPC 8 /F /AHx ID 4549\nEI\nQ\n";
+    // is exactly the case the hex encoding has to keep safe. 7.4.2.1: the
+    // ASCIIHex data carries its `>` end-of-data marker before the `EI`.
+    let content = b"q\nBI /W 2 /H 1 /CS /DeviceGray /BPC 8 /F /AHx ID 4549>\nEI\nQ\n";
     let ops = parse_ops(content, &NoResolve).expect("parse");
     assert_eq!(inline_image_data(&ops), vec![0x45, 0x49]);
 
