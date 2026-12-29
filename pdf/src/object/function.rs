@@ -192,10 +192,14 @@ impl FromDict for Function {
                     (Some(range), _, _) => range.len() / 2,
                     (_, Some(c0), _) => c0.len(),
                     (_, _, Some(c1)) => c1.len(),
-                    _ => bail!("unknown dimensions"),
+                    // the defaults are [0.0] and [1.0]
+                    (None, None, None) => 1,
                 };
                 let mut parts = Vec::with_capacity(n_dim);
-                let input_range = (raw.domain[0], raw.domain[1]);
+                let input_range = match raw.domain[..] {
+                    [x0, x1, ..] => (x0, x1),
+                    _ => bail!("/Domain has {} numbers, expected 2", raw.domain.len()),
+                };
                 for dim in 0..n_dim {
                     let output_range = (
                         raw.range
@@ -377,6 +381,8 @@ pub struct InterpolatedFunctionDim {
 }
 impl InterpolatedFunctionDim {
     pub fn apply(&self, x: f32) -> f32 {
+        let (x0, x1) = self.input_range;
+        let x = x.max(x0).min(x1);
         let y = self.c0 + x.powf(self.exponent) * (self.c1 - self.c0);
         let (y0, y1) = self.output_range;
         y.min(y1).max(y0)
@@ -861,6 +867,38 @@ mod tests {
         d.insert("C1", nums(&[c1]));
         d.insert("N", Primitive::Number(1.0));
         Primitive::Dictionary(d)
+    }
+
+    #[test]
+    fn exponential_clips_to_domain() {
+        let mut d = exp_fn(0.0, 1.0).into_dictionary().unwrap();
+        d.insert("Domain", nums(&[0.25, 0.5]));
+        d.insert("N", Primitive::Number(2.0));
+        let f = Function::from_dict(d, &NoResolve).unwrap();
+        for (x, want) in [(-1.0, 0.0625), (0.25, 0.0625), (0.4, 0.16), (0.9, 0.25)] {
+            let mut out = [0.0];
+            f.apply(&[x], &mut out).unwrap();
+            assert!((out[0] - want).abs() < 1e-6, "{x}: {} != {want}", out[0]);
+        }
+    }
+
+    #[test]
+    fn exponential_without_c0_and_c1() {
+        let mut d = exp_fn(0.0, 1.0).into_dictionary().unwrap();
+        d.remove("C0");
+        d.remove("C1");
+        let f = Function::from_dict(d, &NoResolve).unwrap();
+        assert_eq!(f.output_dim(), 1);
+        let mut out = [0.0];
+        f.apply(&[0.3], &mut out).unwrap();
+        assert_eq!(out, [0.3]);
+    }
+
+    #[test]
+    fn exponential_with_short_domain() {
+        let mut d = exp_fn(0.0, 1.0).into_dictionary().unwrap();
+        d.insert("Domain", nums(&[0.0]));
+        assert!(Function::from_dict(d, &NoResolve).is_err());
     }
 
     fn calculate(program: &str, input: &[f32], n_out: usize) -> Result<Vec<f32>> {
