@@ -235,7 +235,7 @@ pub fn decode_85(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity((data.len() + 4) / 5 * 4);
 
     let mut stream = data.iter().cloned()
-        .filter(|&b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'));
+        .filter(|&b| !matches!(b, 0 | 9 | 10 | 12 | 13 | 32));
 
     let mut symbols = stream.by_ref()
         .take_while(|&b| b != b'~');
@@ -262,8 +262,10 @@ pub fn decode_85(data: &[u8]) -> Result<Vec<u8>> {
         out.extend_from_slice(&last[.. tail_len-1]);
     }
 
-    match (stream.next(), stream.next()) {
-        (Some(b'>'), None) => Ok(out),
+    // The data ends at `~>`, whatever follows. Other readers accept a stream
+    // without it, too.
+    match stream.next() {
+        Some(b'>') | None => Ok(out),
         _ => Err(PdfError::Ascii85TailError)
     }
 }
@@ -333,9 +335,24 @@ fn inflate_bytes(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     read_limited(decoder, limit)
 }
 
+/// Inflates zlib data without its checksum, for the streams where it is wrong
+/// or cut off. Other readers do not check it.
+fn inflate_bytes_unchecked(data: &[u8], limit: usize) -> Result<Vec<u8>> {
+    match *data {
+        [cmf, flg, ref deflated @ ..]
+            if cmf & 0xf == 8 && flg & 0x20 == 0 && u16::from_be_bytes([cmf, flg]) % 31 == 0 =>
+        {
+            inflate_bytes(deflated, limit)
+        }
+        _ => bail!("no zlib header"),
+    }
+}
+
 pub fn flate_decode(data: &[u8], params: &LZWFlateParams, options: &ParseOptions) -> Result<Vec<u8>> {
     decode_with_predictor(data, params, options, |data| {
         if let Ok(decoded) = inflate_bytes_zlib(data, options.object_size_limit) {
+            Ok(decoded)
+        } else if let Ok(decoded) = inflate_bytes_unchecked(data, options.object_size_limit) {
             Ok(decoded)
         } else if let Ok(decoded) = inflate_bytes(data, options.object_size_limit) {
             Ok(decoded)
@@ -572,9 +589,14 @@ pub fn lzw_decode(data: &[u8], params: &LZWFlateParams, options: &ParseOptions) 
         };
 
         let mut writer = SizeLimitedWriter { buf: &mut out, limit: options.object_size_limit };
-        decoder
+        let status = decoder
             .into_stream(&mut writer)
-            .decode_all(data).status?;
+            .decode_all(data).status;
+        match status {
+            // Only the end marker is missing.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            status => status?,
+        }
         check_limits!(out.len(), options.object_size_limit);
         Ok(out)
     })
@@ -926,5 +948,39 @@ mod tests {
         assert!(lzw_decode(&encoded, &LZWFlateParams::default(), &tiny).is_err());
         // two 3 byte repeat runs, 6 bytes in total, over a limit of 4
         assert!(run_length_decode(&[254, b'a', 254, b'b'], &tiny).is_err());
+    }
+
+    #[test]
+    fn flate_checksum_is_not_required() {
+        let data = &b"hello world! hello world!"[..];
+        let params = LZWFlateParams::default();
+        let encoded = flate_encode(data, &params).unwrap();
+        let end = encoded.len() - 4;
+
+        let mut wrong = encoded.clone();
+        wrong[end] ^= 1;
+        for encoded in [&encoded, &wrong[..], &encoded[..end], &encoded[..end + 2]] {
+            assert_eq!(flate_decode(encoded, &params, &ParseOptions::strict()).unwrap(), data);
+        }
+        // a part of the data is missing
+        assert!(flate_decode(&encoded[..end - 4], &params, &ParseOptions::strict()).is_err());
+    }
+
+    #[test]
+    fn lzw_end_marker_is_not_required() {
+        // "-----A---B", the example of 7.4.4.2, with and without its last code
+        let encoded = [0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01];
+        for encoded in [&encoded[..], &encoded[..8]] {
+            let decoded = lzw_decode(encoded, &LZWFlateParams::default(), &ParseOptions::strict()).unwrap();
+            assert_eq!(decoded, b"-----A---B");
+        }
+    }
+
+    #[test]
+    fn base_85_ends_at_the_end_marker_or_the_data() {
+        for encoded in [&b"BOu!rD]j7BEbo80~>"[..], b"BOu!rD]j7BEbo80", b"BOu!r\x0cD]j7BEbo80~>\0", b"BOu!rD]j7BEbo80~>\nxyz"] {
+            assert_eq!(decode_85(encoded).unwrap(), b"hello world!");
+        }
+        assert!(decode_85(b"BOu!rD]j7BEbo80~x").is_err());
     }
 }
