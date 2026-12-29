@@ -39,6 +39,12 @@ pub struct ParseOptions {
     pub allow_xref_error: bool,
     pub allow_invalid_ops: bool,
     pub allow_missing_endobj: bool,
+    /// Accept a stream whose filter does not end properly: a Flate checksum
+    /// that is wrong, missing or cut short, an LZW or RunLength stream
+    /// without its end-of-data code, ASCII85 or ASCIIHex data without its
+    /// end-of-data marker. Tolerant parsing decodes the data and logs a
+    /// warning; strict parsing reports an error.
+    pub allow_damaged_stream_end: bool,
 
     /// maximum number of bytes a stream can be decompressed into
     pub object_size_limit: usize,
@@ -52,6 +58,7 @@ impl ParseOptions {
             allow_xref_error: true,
             allow_invalid_ops: true,
             allow_missing_endobj: true,
+            allow_damaged_stream_end: true,
             object_size_limit: 10 * 1024 * 1024,
             max_img_dim: 4 * 1024,
             safe_jpeg: false,
@@ -66,6 +73,7 @@ impl ParseOptions {
             // reports it instead of silently skipping it.
             allow_invalid_ops: false,
             allow_missing_endobj: false,
+            allow_damaged_stream_end: false,
             object_size_limit: 1024 * 1024,
             max_img_dim: 1024,
             safe_jpeg: true,

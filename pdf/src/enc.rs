@@ -184,24 +184,47 @@ fn encode_nibble(c: u8) -> u8 {
 }
 
 
-pub fn decode_hex(data: &[u8]) -> Result<Vec<u8>> {
+/// A stream decoded, but its filter's encoding does not end properly (a
+/// checksum that is wrong or missing, an end-of-data code or marker that is
+/// missing). Tolerant parsing keeps the data and logs through `warn!`; strict
+/// parsing refuses the stream.
+fn damaged_stream_end(options: &ParseOptions, what: &str) -> Result<()> {
+    if options.allow_damaged_stream_end {
+        warn!("{what}; decoding anyway");
+        Ok(())
+    } else {
+        bail!("{what}")
+    }
+}
+
+pub fn decode_hex(data: &[u8], options: &ParseOptions) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len() / 2);
     let mut high: Option<u8> = None;
-    for (i, b) in data.iter().cloned()
-        .take_while(|&b| b != b'>')
-        .filter(|&b| !matches!(b, 0 | 9 | 10 | 12 | 13 | 32))
-        .enumerate()
-    {
+    let mut bytes = data.iter().cloned()
+        .filter(|&b| !matches!(b, 0 | 9 | 10 | 12 | 13 | 32));
+    let mut i = 0;
+    let mut ended = false;
+    for b in bytes.by_ref() {
+        if b == b'>' {
+            ended = true;
+            break;
+        }
         let nibble = decode_nibble(b).ok_or(PdfError::HexDecode { pos: i, bytes: [b, 0] })?;
         match high.take() {
             Some(h) => out.push(h << 4 | nibble),
             None => high = Some(nibble),
         }
+        i += 1;
     }
     // 7.4.2.1: when the filter meets the end of data with an odd number of
     // digits, the last digit shall be assumed to be followed by 0.
     if let Some(h) = high {
         out.push(h << 4);
+    }
+    if !ended {
+        damaged_stream_end(options, "ASCIIHexDecode: end-of-data marker > missing")?;
+    } else if bytes.next().is_some() {
+        damaged_stream_end(options, "ASCIIHexDecode: data after the end-of-data marker >")?;
     }
     Ok(out)
 }
@@ -231,7 +254,7 @@ fn word_85([a, b, c, d, e]: [u8; 5]) -> Option<[u8; 4]> {
     Some(r.to_be_bytes())
 }
 
-pub fn decode_85(data: &[u8]) -> Result<Vec<u8>> {
+pub fn decode_85(data: &[u8], options: &ParseOptions) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity((data.len() + 4) / 5 * 4);
 
     let mut stream = data.iter().cloned()
@@ -262,11 +285,20 @@ pub fn decode_85(data: &[u8]) -> Result<Vec<u8>> {
         out.extend_from_slice(&last[.. tail_len-1]);
     }
 
-    // The data ends at `~>`, whatever follows. Other readers accept a stream
-    // without it, too.
+    // The data ends at `~>`. A stream without it, or with bytes after it, has
+    // a damaged ending: tolerant parsing decodes it, strict parsing refuses it.
     match stream.next() {
-        Some(b'>') | None => Ok(out),
-        _ => Err(PdfError::Ascii85TailError)
+        Some(b'>') => {
+            if stream.next().is_some() {
+                damaged_stream_end(options, "ASCII85Decode: data after the end-of-data marker ~>")?;
+            }
+            Ok(out)
+        }
+        None => {
+            damaged_stream_end(options, "ASCII85Decode: end-of-data marker ~> missing")?;
+            Ok(out)
+        }
+        Some(_) => Err(PdfError::Ascii85TailError),
     }
 }
 
@@ -353,6 +385,7 @@ pub fn flate_decode(data: &[u8], params: &LZWFlateParams, options: &ParseOptions
         if let Ok(decoded) = inflate_bytes_zlib(data, options.object_size_limit) {
             Ok(decoded)
         } else if let Ok(decoded) = inflate_bytes_unchecked(data, options.object_size_limit) {
+            damaged_stream_end(options, "FlateDecode: the zlib checksum is wrong, missing or cut short")?;
             Ok(decoded)
         } else if let Ok(decoded) = inflate_bytes(data, options.object_size_limit) {
             Ok(decoded)
@@ -594,7 +627,9 @@ pub fn lzw_decode(data: &[u8], params: &LZWFlateParams, options: &ParseOptions) 
             .decode_all(data).status;
         match status {
             // Only the end marker is missing.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                damaged_stream_end(options, "LZWDecode: end-of-data code missing")?;
+            }
             status => status?,
         }
         check_limits!(out.len(), options.object_size_limit);
@@ -676,6 +711,7 @@ pub fn run_length_decode(data: &[u8], options: &ParseOptions) -> Result<Vec<u8>>
     let mut buf = Vec::new();
     let d = data;
     let mut c = 0;
+    let mut ended = false;
 
     while c < data.len() {
         let length = d[c]; // length is first byte
@@ -694,8 +730,12 @@ pub fn run_length_decode(data: &[u8], options: &ParseOptions) -> Result<Vec<u8>>
             buf.extend(std::iter::repeat(b).take(copy));
             c += 2; // move cursor to next run
         } else {
+            ended = true;
             break; // EOD
         }
+    }
+    if !ended {
+        damaged_stream_end(options, "RunLengthDecode: end-of-data code 128 missing")?;
     }
 
     Ok(buf)
@@ -734,8 +774,8 @@ pub fn jbig2_decode(data: &[u8], globals: &[u8]) -> Result<Vec<u8>> {
 
 pub fn decode(data: &[u8], filter: &StreamFilter, options: &ParseOptions) -> Result<Vec<u8>> {
     match *filter {
-        StreamFilter::ASCIIHexDecode => decode_hex(data),
-        StreamFilter::ASCII85Decode => decode_85(data),
+        StreamFilter::ASCIIHexDecode => decode_hex(data, options),
+        StreamFilter::ASCII85Decode => decode_85(data, options),
         StreamFilter::LZWDecode(ref params) => lzw_decode(data, params, options),
         StreamFilter::FlateDecode(ref params) => flate_decode(data, params, options),
         StreamFilter::BrotliDecode(ref params) => brotli_decode(data, params, options),
@@ -920,13 +960,13 @@ mod tests {
         let case = &b"hello world!"[..];
         let encoded = encode_85(case);
         assert_eq!(s(&encoded), "BOu!rD]j7BEbo80~>");
-        let decoded = decode_85(&encoded).unwrap();
+        let decoded = decode_85(&encoded, &ParseOptions::strict()).unwrap();
         assert_eq!(case, &*decoded);
         /*
         assert_eq!(
             s(&decode_85(
                 &lzw_decode(
-                    &decode_85(&include_bytes!("data/t01_lzw+base85.txt")[..]).unwrap(),
+                    &decode_85(&include_bytes!("data/t01_lzw+base85.txt")[..], &ParseOptions::strict()).unwrap(),
                     &LZWFlateParams::default()
                 ).unwrap()
             ).unwrap()),
@@ -956,31 +996,91 @@ mod tests {
         let params = LZWFlateParams::default();
         let encoded = flate_encode(data, &params).unwrap();
         let end = encoded.len() - 4;
+        let strict = ParseOptions::strict();
+        let tolerant = ParseOptions::tolerant();
 
+        // an intact stream decodes in both modes
+        assert_eq!(flate_decode(&encoded, &params, &strict).unwrap(), data);
+        assert_eq!(flate_decode(&encoded, &params, &tolerant).unwrap(), data);
+
+        // a checksum that is wrong, missing or cut short: tolerant decodes it,
+        // strict reports an error
         let mut wrong = encoded.clone();
         wrong[end] ^= 1;
-        for encoded in [&encoded, &wrong[..], &encoded[..end], &encoded[..end + 2]] {
-            assert_eq!(flate_decode(encoded, &params, &ParseOptions::strict()).unwrap(), data);
+        for damaged in [&wrong[..], &encoded[..end], &encoded[..end + 2]] {
+            assert_eq!(flate_decode(damaged, &params, &tolerant).unwrap(), data);
+            assert!(flate_decode(damaged, &params, &strict).is_err());
         }
-        // a part of the data is missing
-        assert!(flate_decode(&encoded[..end - 4], &params, &ParseOptions::strict()).is_err());
+        // a part of the deflate data is missing: an error in both modes
+        for options in [&strict, &tolerant] {
+            assert!(flate_decode(&encoded[..end - 4], &params, options).is_err());
+        }
     }
 
     #[test]
     fn lzw_end_marker_is_not_required() {
         // "-----A---B", the example of 7.4.4.2, with and without its last code
         let encoded = [0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01];
-        for encoded in [&encoded[..], &encoded[..8]] {
-            let decoded = lzw_decode(encoded, &LZWFlateParams::default(), &ParseOptions::strict()).unwrap();
-            assert_eq!(decoded, b"-----A---B");
-        }
+        let params = LZWFlateParams::default();
+        let strict = ParseOptions::strict();
+        let tolerant = ParseOptions::tolerant();
+
+        assert_eq!(lzw_decode(&encoded, &params, &strict).unwrap(), b"-----A---B");
+        assert_eq!(lzw_decode(&encoded, &params, &tolerant).unwrap(), b"-----A---B");
+        // without the end-of-data code
+        assert_eq!(lzw_decode(&encoded[..8], &params, &tolerant).unwrap(), b"-----A---B");
+        assert!(lzw_decode(&encoded[..8], &params, &strict).is_err());
     }
 
     #[test]
     fn base_85_ends_at_the_end_marker_or_the_data() {
-        for encoded in [&b"BOu!rD]j7BEbo80~>"[..], b"BOu!rD]j7BEbo80", b"BOu!r\x0cD]j7BEbo80~>\0", b"BOu!rD]j7BEbo80~>\nxyz"] {
-            assert_eq!(decode_85(encoded).unwrap(), b"hello world!");
+        let strict = ParseOptions::strict();
+        let tolerant = ParseOptions::tolerant();
+
+        // an intact stream, with whitespace allowed around it
+        for encoded in [&b"BOu!rD]j7BEbo80~>"[..], b"BOu!r\x0cD]j7BEbo80~>\0", b"BOu!rD]j7BEbo80~>\n"] {
+            assert_eq!(decode_85(encoded, &strict).unwrap(), b"hello world!");
+            assert_eq!(decode_85(encoded, &tolerant).unwrap(), b"hello world!");
         }
-        assert!(decode_85(b"BOu!rD]j7BEbo80~x").is_err());
+        // no end-of-data marker, or data after it: tolerant decodes, strict errors
+        for encoded in [&b"BOu!rD]j7BEbo80"[..], b"BOu!rD]j7BEbo80~>\nxyz"] {
+            assert_eq!(decode_85(encoded, &tolerant).unwrap(), b"hello world!");
+            assert!(decode_85(encoded, &strict).is_err());
+        }
+        // a `~` that is not followed by `>` is an error in both modes
+        for options in [&strict, &tolerant] {
+            assert!(decode_85(b"BOu!rD]j7BEbo80~x", options).is_err());
+        }
+    }
+
+    #[test]
+    fn hex_end_marker_is_not_required() {
+        let strict = ParseOptions::strict();
+        let tolerant = ParseOptions::tolerant();
+
+        // an intact stream
+        for encoded in [&b"6162>"[..], b"61 62 >"] {
+            assert_eq!(decode_hex(encoded, &strict).unwrap(), b"ab");
+            assert_eq!(decode_hex(encoded, &tolerant).unwrap(), b"ab");
+        }
+        // the marker is missing, or data follows it
+        for encoded in [&b"6162"[..], b"6162>xyz"] {
+            assert_eq!(decode_hex(encoded, &tolerant).unwrap(), b"ab");
+            assert!(decode_hex(encoded, &strict).is_err());
+        }
+    }
+
+    #[test]
+    fn run_length_end_code_is_not_required() {
+        let strict = ParseOptions::strict();
+        let tolerant = ParseOptions::tolerant();
+        let intact = [254, b'a', 255, b'b', 2, b'c', b'b', b'c', 254, b'a', 128];
+
+        assert_eq!(run_length_decode(&intact, &strict).unwrap(), b"aaabbcbcaaa");
+        assert_eq!(run_length_decode(&intact, &tolerant).unwrap(), b"aaabbcbcaaa");
+        // without the 128 end-of-data code
+        let no_eod = &intact[..intact.len() - 1];
+        assert_eq!(run_length_decode(no_eod, &tolerant).unwrap(), b"aaabbcbcaaa");
+        assert!(run_length_decode(no_eod, &strict).is_err());
     }
 }
