@@ -64,6 +64,12 @@ the data itself and set the filter.
 
 ## Deliberate deviations (tolerant)
 
+- **Damaged stream endings** (`ParseOptions::allow_damaged_stream_end`, set by `tolerant()`,
+  clear by `strict()`): the filters with an end marker or checksum — Flate's zlib Adler-32,
+  the LZW end-of-data code, ASCII85 `~>`, ASCIIHex `>`, RunLength 128 — decode data whose
+  ending is damaged and log through `warn!` when the option is set, and return an error in
+  strict mode. Bytes after a proper ASCII85 `~>` or ASCIIHex `>` marker count as a damaged
+  ending. The raw-deflate fallback below is not gated by it.
 - `flate_decode` accepts raw deflate when zlib framing fails (`inflate_bytes` fallback). 7.4.4
   specifies zlib; accepting both is more forgiving, not less.
 - DCTDecode returns rasterised RGB samples (via `zune_jpeg`) rather than the compressed DCT data

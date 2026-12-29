@@ -307,8 +307,9 @@ fn stored_deflate(data: &[u8]) -> Vec<u8> {
 #[test]
 fn c08_asciihex_odd_digit_is_padded() {
     // 7.4.2.1: an odd number of digits: the last digit is followed by 0.
-    assert_eq!(pdf::enc::decode_hex(b"f>").unwrap(), vec![0xf0]);
-    assert_eq!(pdf::enc::decode_hex(b"61 62 7>").unwrap(), vec![0x61, 0x62, 0x70]);
+    let strict = pdf::object::ParseOptions::strict();
+    assert_eq!(pdf::enc::decode_hex(b"f>", &strict).unwrap(), vec![0xf0]);
+    assert_eq!(pdf::enc::decode_hex(b"61 62 7>", &strict).unwrap(), vec![0x61, 0x62, 0x70]);
     // and through the filter interface
     let out = pdf::enc::decode(
         b"f>",
