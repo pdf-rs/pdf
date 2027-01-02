@@ -1255,6 +1255,39 @@ mod tests {
         assert!(err.to_string().contains("needs 4 bytes"), "{err}");
     }
 
+    // 7.10.2: /BitsPerSample also allows 24 and 32 bits.
+    #[test]
+    fn sampled_function_reads_24_and_32_bit_samples() {
+        for (bits, samples) in [
+            (24u32, [0u32, 0x400000, 0xFFFFFF]),
+            (32u32, [0u32, 0x40000000, 0xFFFFFFFF]),
+        ] {
+            let mut data = Vec::new();
+            for sample in samples {
+                data.extend_from_slice(&sample.to_be_bytes()[4 - bits as usize / 8..]);
+            }
+            let entries = [
+                ("Domain", nums(&[0.0, 2.0])),
+                ("Size", size(&[3])),
+                ("BitsPerSample", Primitive::Integer(i64::from(bits))),
+                ("Range", nums(&[0.0, 1.0])),
+            ];
+            let func = sampled_function(&entries, &data).unwrap();
+            let mut out = [0.0];
+            for (x, want) in [(0.0, 0.0), (1.0, 0.25), (1.5, 0.625), (2.0, 1.0)] {
+                func.apply(&[x], &mut out).unwrap();
+                assert!(
+                    (out[0] - want).abs() < 1e-4,
+                    "{bits} bits, x = {x}: got {}, want {want}",
+                    out[0]
+                );
+            }
+
+            data.pop();
+            assert!(sampled_function(&entries, &data).is_err());
+        }
+    }
+
     #[test]
     fn sampled_function_rejects_unsupported_bits_per_sample() {
         let err = sampled_function(
@@ -1310,9 +1343,9 @@ mod sampled {
         if range.is_empty() || range.len() % 2 != 0 {
             bail!("/Range must hold pairs of numbers, found {} values", range.len());
         }
-        if !matches!(bits_per_sample, 1 | 2 | 4 | 8 | 12 | 16) {
+        if !matches!(bits_per_sample, 1 | 2 | 4 | 8 | 12 | 16 | 24 | 32) {
             bail!(
-                "/BitsPerSample {} is not one of 1, 2, 4, 8, 12, 16",
+                "/BitsPerSample {} is not one of 1, 2, 4, 8, 12, 16, 24, 32",
                 bits_per_sample
             );
         }
@@ -1393,7 +1426,7 @@ mod sampled {
             stride = stride.saturating_mul(n as usize);
         }
 
-        let max_sample = ((1u32 << bits_per_sample) - 1) as f32;
+        let max_sample = ((1u64 << bits_per_sample) - 1) as f32;
         let mut samples = Vec::with_capacity(n_values);
         for k in 0..n_values {
             let channel = k % output_dim;
